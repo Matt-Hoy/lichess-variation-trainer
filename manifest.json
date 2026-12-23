@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Lichess Variation Trainer",
+  "version": "0.1.0",
+  "description": "Train all variations of a Lichess study chapter in shuffled order, with per-line and overall scoring.",
+  "permissions": ["storage"],
+  "host_permissions": ["https://lichess.org/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Lichess Variation Trainer"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://lichess.org/study/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["core.js", "page.js"],
+      "matches": ["https://lichess.org/*"]
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "lichess-variation-trainer@example.local",
+      "strict_min_version": "121.0"
+    }
+  }
+}

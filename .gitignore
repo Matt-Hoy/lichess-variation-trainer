@@ -1,0 +1,26 @@
+# OS junk
+.DS_Store
+
+# Packaged extension builds (regenerate from source instead of committing)
+*.zip
+*.xpi
+web-ext-artifacts/
+
+# Dependencies / tooling, if added later (e.g. web-ext, npm test setup)
+node_modules/
+coverage/
+*.log
+
+# Local secrets, if ever needed (e.g. a Lichess OAuth token for API access)
+.env
+.env.*
+!.env.example
+
+# Throwaway Firefox profiles used for headless testing
+.firefox-profile/
+firefox-profile/
+
+# Editor files
+.vscode/
+.idea/
+*.swp

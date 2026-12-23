@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Lichess Variation Trainer — Settings</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; max-width: 560px; }
+  fieldset { margin-bottom: 16px; }
+  label { display: block; margin: 6px 0; }
+  .saved { color: #1a7f37; min-height: 1.2em; }
+</style></head>
+<body>
+  <h1>Lichess Variation Trainer — Settings</h1>
+  <fieldset>
+    <legend>Where should each variation line start?</legend>
+    <label><input type="radio" name="mode" value="full"> From move 1 — play the whole line from the chapter start every time.</label>
+    <label><input type="radio" name="mode" value="branch"> From its branch point — jump straight to where the line leaves the mainline.</label>
+  </fieldset>
+  <p class="saved" id="saved"></p>
+  <p>Scoring: only your first attempt at each move counts. “View the solution” and
+     wrong moves count as a miss for that move; the line then continues.</p>
+  <script src="options.js"></script>
+</body>
+</html>
