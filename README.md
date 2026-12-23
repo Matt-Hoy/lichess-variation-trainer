@@ -19,7 +19,12 @@ on Firefox restart).
 ## How it works
 
 - The panel lists every leaf line of the chapter in **shuffled order** with
-  a live percentage per completed line.
+  a live percentage per completed line. Lines are labelled only by the
+  defining opponent move (e.g. `4...d5`), or `Initial Position` — move
+  lists are never shown before you've played them.
+- The panel docks beside the board when there is room; click the **✕** in
+  its header to hide it entirely (a slim *Trainer* tab reopens it, and the
+  hidden state persists across reloads).
 - **Scoring:** only your *first attempt* at each move counts.
   - Correct first try → counts correct.
   - Wrong move first → that move is a miss; the position retries automatically.

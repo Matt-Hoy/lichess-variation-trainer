@@ -39,11 +39,14 @@
   }
   const settingsKey = 'ltrainer.settings';
   const sessionKey = (studyId, chapterId) => `ltrainer.session.${studyId}.${chapterId}`;
-  let settings = { mode: 'full' };
+  let settings = { mode: 'full', hidden: false };
   async function loadSettings() {
     try {
       const v = await storage('get', settingsKey);
-      if (v && (v.mode === 'full' || v.mode === 'branch')) settings = v;
+      if (v) {
+        if (v.mode === 'full' || v.mode === 'branch') settings.mode = v.mode;
+        settings.hidden = !!v.hidden;
+      }
     } catch (e) { /* keep defaults */ }
   }
   function saveSettings() { storage('set', settingsKey, settings).catch(() => {}); }
@@ -322,6 +325,23 @@
     renderControls();
   }
 
+  /** Sessions saved before labels existed have no per-item label; recompute
+   *  them from the live chapter tree (matched by line path). */
+  function backfillLabels(sess) {
+    if (!sess || !analysis || !analysis.tree) return;
+    const byPath = new Map(collectLines().map(l => [l.path, l]));
+    let changed = false;
+    for (const it of sess.items) {
+      if (it.label) continue;
+      const line = byPath.get(it.path);
+      if (line) {
+        it.label = C.labelFor(line, sess.mode, sess.orientation, analysis.tree.root.ply);
+        changed = true;
+      }
+    }
+    if (changed) saveSession();
+  }
+
   async function loadSessionForChapter(info) {
     const key = `${info.studyId}/${info.chapterId}`;
     if (loadedForChapter === key) return;
@@ -333,11 +353,15 @@
       const saved = await storage('get', sessionKey(info.studyId, info.chapterId));
       if (saved && saved.version === 1 && Array.isArray(saved.items)) {
         session = saved;
+        backfillLabels(session);
       }
     } catch (e) { /* fresh start */ }
     renderControls();
     renderList();
     refreshPanelStats();
+    if (session && session.status === 'active') {
+      setStatus('Saved session found — press Resume saved to continue it, or start a new one.');
+    }
   }
 
   function resumeSession() {
@@ -361,13 +385,15 @@
     <style>
       .panel { font: 13px/1.45 system-ui, sans-serif; background:#262421; color:#ededed;
         border:1px solid #4a4643; border-radius:10px; box-shadow:0 10px 36px rgba(0,0,0,.55);
-        overflow:hidden; }
+        overflow:hidden; display:flex; flex-direction:column; max-height:calc(100vh - 76px); }
+      #hideBtn { background:transparent; color:#cfc9c2; padding:2px 7px; font-weight:400; }
+      #hideBtn:hover { background:#4d4a47; }
       .head { display:flex; align-items:center; gap:8px; padding:8px 10px; background:#322f2c;
         cursor:pointer; user-select:none; }
       .head b { flex:1; font-size:13px; letter-spacing:.02em; }
       .chev { transition: transform .15s; opacity:.75; }
       .collapsed .chev { transform: rotate(-90deg); }
-      .body { padding:10px; }
+      .body { padding:10px; overflow-y:auto; min-height:0; }
       .collapsed .body { display:none; }
       .row { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0; align-items:center; }
       button { background:#3d9a50; color:#fff; border:0; border-radius:6px; padding:6px 10px;
@@ -380,7 +406,8 @@
       .stats { font-size:12px; color:#cfc9c2; margin:6px 0; }
       .stats b { color:#fff; }
       .status { font-size:12px; color:#a8e6b0; min-height:16px; margin:4px 0; }
-      ol.lines { margin:8px 0 2px; padding:0; list-style:none; max-height:42vh; overflow:auto; }
+      ol.lines { margin:8px 0 2px; padding:0; list-style:none; max-height:36vh; overflow:auto; }
+      .cnt { color:#9a958f; font-size:11px; white-space:nowrap; }
       ol.lines li { display:flex; gap:8px; padding:4px 6px; border-radius:6px; align-items:baseline; }
       ol.lines li:nth-child(odd) { background:rgba(255,255,255,.04); }
       ol.lines li.current { background:rgba(61,154,80,.28); outline:1px solid #3d9a50; }
@@ -399,7 +426,7 @@
         padding:12px; border-radius:8px; }
     </style>
     <div class="panel" id="panel">
-      <div class="head" id="head"><b>♟ Variation Trainer</b><span class="chev">▾</span></div>
+      <div class="head" id="head"><b>♟ Variation Trainer</b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
       <div class="body">
         <div class="row">
           <label for="modeSel">Start lines:</label>
@@ -418,6 +445,17 @@
     <div id="modal"></div>`;
   document.documentElement.appendChild(host);
 
+  // Slim reopen tab, visible only while the panel is hidden entirely.
+  const chip = document.createElement('button');
+  chip.id = 'ltrainer-chip';
+  chip.textContent = 'Trainer';
+  chip.title = 'Show Variation Trainer panel';
+  chip.style.cssText = 'position:fixed;right:0;top:38%;z-index:2147483000;writing-mode:vertical-rl;' +
+    'background:#322f2c;color:#ededed;border:1px solid #4a4643;border-right:0;border-radius:8px 0 0 8px;' +
+    'padding:12px 5px;cursor:pointer;font:600 12px system-ui,sans-serif;display:none;';
+  chip.addEventListener('click', () => setHidden(false));
+  document.documentElement.appendChild(chip);
+
   const $ = sel => shadow.querySelector(sel);
   const panelEl = $('#panel');
   $('#head').addEventListener('click', () => panelEl.classList.toggle('collapsed'));
@@ -428,7 +466,42 @@
     setStatus('Start-at setting saved: ' + (settings.mode === 'branch' ? 'from branch point' : 'from move 1') + ' (applies to new sessions).');
   });
 
-  function togglePanel() { host.style.display = host.style.display === 'none' ? '' : 'none'; }
+  function setHidden(h) {
+    settings.hidden = !!h;
+    host.style.display = h ? 'none' : '';
+    chip.style.display = h ? '' : 'none';
+    saveSettings();
+    if (!h) positionPanel();
+  }
+  function togglePanel() { setHidden(!settings.hidden); }
+  $('#hideBtn').addEventListener('click', ev => { ev.stopPropagation(); setHidden(true); });
+
+  /**
+   * Dock the panel in the gutter right of the board when there is room
+   * (so it never covers the board or the feedback mascot below it);
+   * otherwise fall back to a bounded overlay at the top-right.
+   */
+  function positionPanel() {
+    if (!panelEl) return;
+    const board = document.querySelector('.study__board, .main-board');
+    if (board) {
+      const r = board.getBoundingClientRect();
+      if (window.innerWidth - r.right >= 330) {
+        host.style.left = (r.right + 10) + 'px';
+        host.style.right = 'auto';
+        host.style.top = Math.max(8, r.top) + 'px';
+        host.style.width = '320px';
+        panelEl.style.maxHeight = r.height + 'px';
+        return;
+      }
+    }
+    host.style.left = 'auto';
+    host.style.right = '10px';
+    host.style.top = '64px';
+    host.style.width = 'min(320px, 92vw)';
+    panelEl.style.maxHeight = 'min(600px, 78vh)';
+  }
+  window.addEventListener('resize', positionPanel);
   function esc(s) {
     return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
@@ -440,17 +513,20 @@
   function renderControls(force) {
     const box = $('#controls');
     if (!box) return;
+    const live = !!(session && session.status === 'active' && currentItem);
     const sig = session
-      ? `${session.status}|${session.currentIndex}|${session.items.filter(i => i.done).length}`
+      ? `${session.status}|${session.currentIndex}|${session.items.filter(i => i.done).length}|${live ? 'live' : 'idle'}`
       : 'none';
     if (!force && sig === controlsSignature) return;
     controlsSignature = sig;
-    const hasActive = session && session.status === 'active';
-    const hasSaved = session && session.status !== 'active' && session.items.some(i => i.done || C.itemAttempted(i) > 0);
+    // A saved session with status 'active' is NOT live after a page reload
+    // (currentItem is null) — it must offer Resume, not the live controls.
+    const resumable = !!(session && session.items.some(i => !i.done));
+    const hasSaved = !!(session && session.items.some(i => i.done || C.itemAttempted(i) > 0));
     let html = '';
-    if (!hasActive) {
+    if (!live) {
       html += '<button id="btnStart">▶ Start shuffled session</button>';
-      if (hasSaved) html += '<button id="btnResume" class="secondary">Resume saved</button>';
+      if (resumable || hasSaved) html += '<button id="btnResume" class="secondary">Resume saved</button>';
     } else {
       html += '<button id="btnNext" class="secondary">Next line ⟶</button>';
       html += '<button id="btnEnd" class="danger">End session early</button>';
@@ -505,9 +581,10 @@
         right = `<span class="pct ${a === null ? '' : pctClass(a)}">${a === null ? '▶ …' : a + '% ▶'}</span>`;
       } else if (C.itemAttempted(it) > 0) right = `<span class="pct ${pctClass(C.itemPct(it))}">${C.itemPct(it)}%</span>`;
       else right = '<span class="pct" style="color:#9a958f">—</span>';
-      const label = `${esc(C.lineLabel(it))}`;
-      const title = esc(it.sans.join(' '));
-      return `<li class="${it.done ? 'done' : ''} ${i === curIdx ? 'current' : ''}"><span class="idx">${i + 1}.</span><span class="lab" title="${title}">${label}</span>${right}</li>`;
+      const label = esc(C.lineLabel(it));
+      const moveCount = it.totalUserMoves || 0;
+      const title = esc(`${C.lineLabel(it)} · ${moveCount} moves`);
+      return `<li class="${it.done ? 'done' : ''} ${i === curIdx ? 'current' : ''}"><span class="idx">${i + 1}.</span><span class="lab" title="${title}">${label}</span><span class="cnt">${moveCount} moves</span>${right}</li>`;
     }).join('');
   }
 
@@ -561,15 +638,17 @@
       currentItem = null;
       await loadSessionForChapter(info);
     }
-    if (session && session.status === 'active') patchGp();
+    if (session && session.status === 'active' && currentItem) patchGp();
     else if (session) { /* keep panel state; do not patch */ }
     // If a session is active in memory for this chapter, ensure list reflects it.
     if (session && loadedForChapter === key) { renderControls(); }
+    positionPanel();
   }
 
   (async () => {
     await loadSettings();
     modeSel.value = settings.mode;
+    setHidden(!!settings.hidden);
     setInterval(poll, 600);
     poll();
   })();

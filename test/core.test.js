@@ -46,6 +46,9 @@ const sFull = C.createSession({
 assert.strictEqual(sFull.items.length, 2);
 const varItem = sFull.items.find(i => i.path === varl.path);
 const mainItem = sFull.items.find(i => i.path === main.path);
+assert.strictEqual(varItem.label, '3...d5', 'variation labelled by defining opponent move');
+assert.strictEqual(mainItem.label, 'Initial Position', 'mainline labelled Initial Position');
+assert.strictEqual(C.lineLabel(varItem), '3...d5');
 assert.strictEqual(varItem.totalUserMoves, 4, 'white moves: e4 Nf3 d4 Nxe5');
 assert.strictEqual(mainItem.totalUserMoves, 6, 'white moves: e4 Nf3 d4 Nxd4 Qxd4 Qe3');
 

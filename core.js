@@ -102,6 +102,33 @@
     return a;
   }
 
+  /** "4...d5" / "3.d4" style label for a single node. */
+  function moveLabel(node) {
+    const num = Math.floor((node.ply - 1) / 2) + 1;
+    return node.ply % 2 === 0 ? `${num}...${node.san}` : `${num}.${node.san}`;
+  }
+
+  /**
+   * Non-spoiling label for a line: the opponent move that defines the
+   * variation (the first move where the line leaves the mainline, when
+   * that move is the opponent's). Lines whose first trained move is the
+   * user's from the open board are "Initial Position"; lines diverging
+   * with a user move are labelled by the preceding (already visible)
+   * move instead of giving the user's move away.
+   */
+  function labelFor(line, mode, orientation, rootPly) {
+    const startDepth = startPathFor(line, mode).length / 2;
+    const firstSeg = line.nodes[startDepth];
+    if (!firstSeg) return 'Initial Position';
+    if (line.divergenceDepth === 0) {
+      return moverColor(firstSeg, rootPly) !== orientation ? moveLabel(firstSeg) : 'Initial Position';
+    }
+    const divNode = line.nodes[line.divergenceDepth];
+    if (divNode && moverColor(divNode, rootPly) !== orientation) return moveLabel(divNode);
+    const prev = line.nodes[line.divergenceDepth - 1];
+    return prev ? `After ${moveLabel(prev)}` : 'Initial Position';
+  }
+
   /**
    * Build a session object from enumerated lines.
    * lines: output of enumerateLeafLines. rng: () -> [0,1)
@@ -122,6 +149,7 @@
         startPath: startPathFor(line, mode),
         sans: line.nodes.map(n => n.san),
         divergenceDepth: line.divergenceDepth,
+        label: labelFor(line, mode, orientation, rootPly),
         totalUserMoves: userPositions.length,
         userPositions,            // position paths where user must move
         results: {},              // positionPath -> true (correct) | false (miss)
@@ -201,14 +229,23 @@
     };
   }
 
-  /** Short human label for a line: last few SANs plus divergence context. */
+  /**
+   * Display label for a line. Must never reveal moves the user is meant
+   * to find, so it is just the defining opponent move (or "Initial
+   * Position" / "After <last visible move>"). Full SAN is only used in
+   * the post-session report.
+   */
   function lineLabel(item) {
-    const sans = item.sans;
-    const from = Math.max(0, item.divergenceDepth - 1);
-    const tail = sans.slice(from, from + 4);
-    const head = tail.join(' ');
-    const more = sans.length - from > 4 ? ' …' : '';
-    return `${head}${more} (${sans.length} ply)`;
+    if (item.label) return item.label;
+    // Fallback for sessions saved by older versions (no label stored):
+    // reconstruct conservatively from stored SANs + divergence depth.
+    const sans = item.sans || [];
+    if (!item.divergenceDepth) return 'Initial Position';
+    // sans[divergenceDepth] is the diverging move; only show it when it
+    // cannot be the user's based on ply parity is unavailable here, so
+    // fall back to the preceding move reference.
+    const prev = sans[item.divergenceDepth - 1];
+    return prev ? `After ${prev}` : 'Initial Position';
   }
 
   function formatReport(session) {
@@ -248,7 +285,7 @@
   const api = {
     isPermanent, visibleChildrenOf, plyColor, moverColor,
     enumerateLeafLines, startPathFor, userMovePositions,
-    fisherYates, createSession, recordResult,
+    fisherYates, createSession, recordResult, moveLabel, labelFor,
     itemCorrect, itemAttempted, itemPct, itemAttemptedPct, finishItem,
     overallStats, lineLabel, formatReport,
   };
