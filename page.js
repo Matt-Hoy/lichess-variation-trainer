@@ -30,8 +30,10 @@
       const v = d.value || {};
       if (v.mode === 'full' || v.mode === 'branch') settings.mode = v.mode;
       if (['never', 'lapsed', 'always'].includes(v.schedulePerfect)) settings.schedulePerfect = v.schedulePerfect;
+      if (v.scope === 'chapter' || v.scope === 'study') settings.scope = v.scope;
       settings.hidden = !!v.hidden;
       if (typeof modeSel !== 'undefined' && modeSel) modeSel.value = settings.mode;
+      if (typeof scopeSel !== 'undefined' && scopeSel) scopeSel.value = settings.scope;
       setHidden(settings.hidden, false);
     }
   });
@@ -47,7 +49,11 @@
   }
   const settingsKey = 'ltrainer.settings';
   const sessionKey = (studyId, chapterId) => `ltrainer.session.${studyId}.${chapterId}`;
-  let settings = { mode: 'full', hidden: false, schedulePerfect: 'never' };
+  const studySessionKey = studyId => `ltrainer.session.${studyId}.study`;
+  function storageKeyForSession(s) {
+    return s && s.scope === 'study' ? studySessionKey(s.studyId) : sessionKey(s.studyId, s.chapterId);
+  }
+  let settings = { mode: 'full', hidden: false, schedulePerfect: 'never', scope: 'chapter' };
   async function loadSettings() {
     try {
       const v = await storage('get', settingsKey);
@@ -55,6 +61,7 @@
         if (v.mode === 'full' || v.mode === 'branch') settings.mode = v.mode;
         settings.hidden = !!v.hidden;
         if (['never', 'lapsed', 'always'].includes(v.schedulePerfect)) settings.schedulePerfect = v.schedulePerfect;
+        if (v.scope === 'chapter' || v.scope === 'study') settings.scope = v.scope;
       }
     } catch (e) { /* keep defaults */ }
   }
@@ -87,7 +94,7 @@
   async function scheduleLine(item) {
     if (!session || !item.done) return;
     const now = Date.now();
-    const key = catalogKeyFor(session.studyId, session.chapterId, item.path);
+    const key = catalogKeyFor(session.studyId, item.chapterId || session.chapterId, item.path);
     let cat = catalog, stats = lineStats;
     try {
       const [c, s] = await Promise.all([storage('get', catalogKey), storage('get', statsKey)]);
@@ -101,7 +108,7 @@
     // SAN sequence first (stable), then by label + path prefix for entries
     // created before sans was stored. Found entries are re-keyed to today.
     const sansKey = (item.sans || []).join(' ');
-    const matchesEntry = e => e && e.studyId === session.studyId && e.chapterId === session.chapterId && (
+    const matchesEntry = e => e && e.studyId === session.studyId && e.chapterId === (item.chapterId || session.chapterId) && (
       e.path === item.path ||
       (e.sansKey && e.sansKey === sansKey) ||
       (e.sans && e.sans.join(' ') === sansKey) ||
@@ -117,8 +124,8 @@
     if (catKey !== key) console.warn('[LTrainer] catalog key mismatch resolved', key, '->', catKey);
     const recordedStats = {
       ...C.recordLineStats(stats[stKey], item.pct, item.totalUserMoves, C.itemCorrect(item), now),
-      studyId: session.studyId, chapterId: session.chapterId,
-      chapterName: session.chapterName, path: item.path, label: C.lineLabel(item),
+      studyId: session.studyId, chapterId: item.chapterId || session.chapterId,
+      chapterName: item.chapterName || session.chapterName, path: item.path, label: C.lineLabel(item),
       sans: item.sans, sansKey,
     };
     if (stKey !== key) delete stats[stKey];
@@ -131,8 +138,8 @@
       if (catKey !== key) delete cat[catKey];
       cat[key] = {
         ...C.scheduleReview(prev || C.newCard(now), item.pct, now),
-        studyId: session.studyId, chapterId: session.chapterId,
-        chapterName: session.chapterName, path: item.path, label: C.lineLabel(item),
+        studyId: session.studyId, chapterId: item.chapterId || session.chapterId,
+        chapterName: item.chapterName || session.chapterName, path: item.path, label: C.lineLabel(item),
         sans: item.sans, sansKey,
       };
     }
@@ -153,37 +160,25 @@
     return { decision, verified };
   }
 
-  function duePathsForChapter() {
-    let sid, cid;
-    if (session) { sid = session.studyId; cid = session.chapterId; }
-    else if (analysis) { const info = studyInfo(analysis); sid = info.studyId; cid = info.chapterId; }
-    if (!sid || !cid) return [];
+  /** Raw catalog entries due now, scoped by settings/session scope (whole
+   *  study or just one chapter). Path resolution against each chapter's
+   *  current tree happens at session-creation time in startNewSession. */
+  function dueEntriesForScope() {
+    let sid, cid = null;
+    const scope = session ? (session.scope || 'chapter') : settings.scope;
+    if (session) {
+      sid = session.studyId;
+      if (scope !== 'study') cid = session.chapterId;
+    } else if (analysis) {
+      const info = studyInfo(analysis);
+      sid = info.studyId;
+      if (scope !== 'study') cid = info.chapterId;
+    }
+    if (!sid) return [];
     const now = Date.now();
-    // Resolve stored paths against today's tree: Lichess node IDs can drift
-    // between page loads (see scheduleLine), so match by SAN sequence, then
-    // label + path-prefix for legacy entries without sans stored.
-    let lines = [];
-    try { if (analysis && analysis.tree) lines = collectLines(); } catch (e) { /* use stored paths */ }
-    const bySans = new Map(lines.map(l => [l.nodes.map(n => n.san).join(' '), l.path]));
-    const byPath = new Map(lines.map(l => [l.path, l.path]));
-    const orientation = session ? session.orientation : (analysis ? studyInfo(analysis).orientation : 'white');
-    const rootPly = analysis && analysis.tree && analysis.tree.root ? analysis.tree.root.ply : 0;
-    const modeNow = session ? session.mode : settings.mode;
-    const resolve = e => {
-      const sk = e.sansKey || (e.sans ? e.sans.join(' ') : null);
-      if (sk && bySans.has(sk)) return bySans.get(sk);
-      if (byPath.has(e.path)) return e.path;
-      const cand = lines.find(l => e.path && l.path.length === e.path.length &&
-        l.path.slice(0, -4) === e.path.slice(0, -4) &&
-        C.labelFor(l, modeNow, orientation, rootPly) === e.label);
-      return cand ? cand.path : null;
-    };
     const out = [];
     for (const e of Object.values(catalog)) {
-      if (e && e.studyId === sid && e.chapterId === cid && C.isDue(e, now)) {
-        const p = resolve(e);
-        if (p) out.push(p);
-      }
+      if (e && e.studyId === sid && (!cid || e.chapterId === cid) && C.isDue(e, now)) out.push(e);
     }
     return out;
   }
@@ -192,13 +187,14 @@
   let session = null;      // core session object (plain JSON)
   let currentItem = null;
   let liveTreeSig = null;  // fingerprint of the chapter tree when the session went live
+  let expectingChapterId = null; // target chapter of a programmatic switch in flight
   let loadedForChapter = null; // "studyId/chapterId" session was loaded for
   let saveTimer = null;
   function saveSession() {
     if (!session) return;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-      storage('set', sessionKey(session.studyId, session.chapterId), session).catch(() => {});
+      storage('set', storageKeyForSession(session), session).catch(() => {});
     }, 150);
   }
 
@@ -329,7 +325,7 @@
 
     // ---- scoring (first attempt per user-move position only) ----
     if (!positioning && !navigateBack && !replaying && currentItem && !currentItem.done) {
-      const parWasMyMove = positionColor(parNode) === session.orientation;
+      const parWasMyMove = positionColor(parNode) === (currentItem.orientation || session.orientation);
       if (state.feedback === 'bad' && parWasMyMove) {
         if (C.recordResult(currentItem, parPath, false)) { saveSession(); refreshPanelStats(); }
       } else if (onTarget && parWasMyMove && a.path.length === parPath.length + 2) {
@@ -351,8 +347,16 @@
     } else if (state.feedback === 'end' && onTarget && a.path === currentItem.path && !currentItem.done && !positioning) {
       C.finishItem(currentItem);
       const doneItem = currentItem;
+      // Completing the final unfinished line ends the session right here:
+      // there is no "Next line". Lichess's native end-of-chapter view is
+      // restored (chapter scope: "Next chapter" + "Play again"; whole-study
+      // scope keeps "Next chapter" suppressed — see relabelPlayAgain).
+      const isLastLine = session.items.every(i => i.done);
       Promise.resolve(scheduleLine(doneItem)).then(res => {
-        if (currentItem !== doneItem || !res) return;
+        if (!res) return;
+        // Suppress if the user has already moved on to another line;
+        // when finishing, currentItem is null and the status belongs here.
+        if (currentItem !== doneItem && currentItem !== null) return;
         if (res.decision === 'graduate') {
           setStatus(res.verified
             ? `${doneItem.pct}% — graduated from the review pool ✓`
@@ -365,11 +369,15 @@
           setStatus(`${doneItem.pct}% — perfect lines aren't scheduled ✓`);
         }
       }).catch(e => console.warn('[LTrainer] scheduleLine failed', e));
-      awaitingAdvance = true;
-      relabelPlayAgain();
-      saveSession();
-      refreshPanelStats();
-      renderList();
+      if (isLastLine) {
+        finishSession('finished');
+      } else {
+        awaitingAdvance = true;
+        relabelPlayAgain();
+        saveSession();
+        refreshPanelStats();
+        renderList();
+      }
     }
 
     // ---- auto-advance opponent moves / retry wrong moves ----
@@ -483,18 +491,22 @@
 
     let dropped = 0;
     const kept = [];
+    const curChapId = studyInfo(analysis).chapterId;
     for (const it of session.items) {
       if (it === currentItem) { kept.push(it); continue; }
+      // Items from other chapters of a whole-study session are unaffected
+      // by this chapter's edit; leave them as-is.
+      if ((it.chapterId || session.chapterId) !== curChapId) { kept.push(it); continue; }
       const line = findLine(it);
       if (!line) { dropped++; continue; }
       if (!it.done) {
         it.path = line.path;
         it.startPath = C.startPathFor(line, session.mode);
-        it.userPositions = C.userMovePositions(line, session.mode, session.orientation, analysis.tree.root.ply);
+        it.userPositions = C.userMovePositions(line, session.mode, it.orientation || session.orientation, analysis.tree.root.ply);
         it.totalUserMoves = it.userPositions.length;
         if (it.totalUserMoves === 0) { dropped++; continue; }
       }
-      it.label = C.labelFor(line, session.mode, session.orientation, analysis.tree.root.ply);
+      it.label = C.labelFor(line, session.mode, it.orientation || session.orientation, analysis.tree.root.ply);
       kept.push(it);
     }
     session.items = kept;
@@ -508,9 +520,180 @@
     if (dropped) setStatus(`Chapter updated — ${dropped} changed line${dropped === 1 ? '' : 's'} removed from this session.`);
   }
 
-  function startLine(index, opts) {
+  function sleepMs(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+  function gpNowSafe() {
+    try { return analysis && typeof analysis.gamebookPlay === 'function' ? analysis.gamebookPlay() : null; }
+    catch (e) { return null; }
+  }
+
+  /** Server data for the loaded chapter, once Lichess has actually loaded
+   *  `targetId` (vm.chapterId flips immediately on setChapter, long before
+   *  the chapter data arrives). */
+  function loadedChapterData(targetId) {
+    const study = analysis && analysis.study;
+    const ch = study && study.data && study.data.chapter;
+    return ch && ch.id === targetId ? ch : null;
+  }
+
+  /**
+   * Owners/contributors open their own gamebook chapters in analyse mode:
+   * no GamebookPlayCtrl exists and the tree nodes never get their `gamebook`
+   * stamp, so collectLines() finds nothing. Ask Lichess to play the chapter
+   * instead (its own setGamebookOverride does the stamping/instantiation).
+   * No-op for other users' chapters and wherever gp already exists.
+   */
+  function ensureGamebookPlay(targetId) {
+    const study = analysis && analysis.study;
+    if (!study) return false;
+    const ch = loadedChapterData(targetId);
+    if (!ch || !ch.gamebook) return false;
+    if (gpNowSafe()) return true;
+    if (typeof study.setGamebookOverride === 'function') {
+      try { study.setGamebookOverride('play'); } catch (e) { console.warn('[LTrainer] setGamebookOverride failed', e); }
+    }
+    return !!gpNowSafe();
+  }
+
+  /** Switch the Lichess study chapter and wait until its data is loaded.
+   *  Never blocks indefinitely: Lichess's reload is throttled, so the
+   *  setChapter promise can lag well behind the actual chapter load — race
+   *  it and poll for the loaded data instead. A chapter whose data says it
+   *  isn't a gamebook lesson settles immediately (no controller will ever
+   *  appear); callers just collect zero lines from it and move on. */
+  async function switchChapter(targetId) {
+    if (!analysis || !analysis.study) return false;
+    if (studyInfo(analysis).chapterId === targetId) {
+      ensureGamebookPlay(targetId);
+      return true;
+    }
+    const study = analysis.study;
+    expectingChapterId = targetId;
+    let p = null;
+    try {
+      if (typeof study.setChapter === 'function') p = study.setChapter(targetId);
+      else if (study.chapterSelect && typeof study.chapterSelect.set === 'function') p = study.chapterSelect.set(targetId);
+      else { expectingChapterId = null; return false; }
+    } catch (e) { console.warn('[LTrainer] setChapter failed', e); }
+    if (p && typeof p.then === 'function') {
+      await Promise.race([p.catch(() => {}), sleepMs(3500)]);
+    }
+    const t0 = Date.now();
+    let forcedAt = 0;
+    while (Date.now() - t0 < 8000) {
+      if (studyInfo(analysis).chapterId === targetId) {
+        let n = 0;
+        try { n = collectLines().length; } catch (e) { /* not ready */ }
+        const g = gpNowSafe();
+        if (n && g) { expectingChapterId = null; return true; }
+        const ch = loadedChapterData(targetId);
+        if (ch) {
+          // Chapter data has landed.
+          if (ch.gamebook === false) { expectingChapterId = null; return true; }
+          if (ch.gamebook && !g) {
+            ensureGamebookPlay(targetId);
+            if (!forcedAt) forcedAt = Date.now();
+            else if (Date.now() - forcedAt > 2000) { expectingChapterId = null; return true; }
+          } else if (ch.gamebook && g && !n && forcedAt && Date.now() - forcedAt > 2000) {
+            expectingChapterId = null; return true; // loaded & playing, but no lines
+          }
+        } else if (!study.data || !study.data.chapter) {
+          // Older Lichess/mock without chapter data: lines+gp is all we get.
+          if (n && g) { expectingChapterId = null; return true; }
+        }
+      }
+      await sleepMs(120);
+    }
+    expectingChapterId = null;
+    return studyInfo(analysis).chapterId === targetId;
+  }
+
+  /**
+   * Remap a chapter's session items onto the live tree now that we're on
+   * that chapter. Items gathered from the study PGN carry synthetic paths;
+   * saved-session items may carry paths drifted since the save. Matching
+   * is by SAN sequence (stable). Items with no live counterpart are
+   * dropped; when none match, the whole chapter's items are dropped
+   * (not a lesson chapter, or edited beyond recognition).
+   * Returns { dropped: [item...] } (items already removed from session).
+   */
+  function resolveChapterItems(chapterId) {
+    const dropped = [];
+    if (!session || !analysis || !analysis.tree) return { dropped };
+    const items = session.items.filter(it => (it.chapterId || session.chapterId) === chapterId);
+    if (!items.length) return { dropped };
+    let lines;
+    try { lines = collectLines(); } catch (e) { return { dropped }; }
+    const liveRootPly = analysis.tree.root.ply;
+    const bySans = new Map();
+    for (const l of lines) bySans.set(l.nodes.map(n => n.san).join(' '), l);
+    let matched = 0;
+    for (const it of items) {
+      const line = bySans.get((it.sans || []).join(' '));
+      if (!line) { dropped.push(it); continue; }
+      // Cheap identity check: already resolved onto this live path.
+      if (it.path === line.path && it.startPath === C.startPathFor(line, session.mode)) { matched++; continue; }
+      matched++;
+      it.path = line.path;
+      it.startPath = C.startPathFor(line, session.mode);
+      it.nodes = line.nodes;
+      it.lastDivergenceDepth = line.lastDivergenceDepth || 0;
+      it.label = C.labelFor(line, session.mode, it.orientation || session.orientation, liveRootPly);
+      if (!Object.keys(it.results || {}).length) {
+        it.userPositions = C.userMovePositions(line, session.mode, it.orientation || session.orientation, liveRootPly);
+        it.totalUserMoves = it.userPositions.length;
+      }
+    }
+    if (dropped.length) {
+      const dropSet = new Set(dropped);
+      session.items = session.items.filter(it => !dropSet.has(it));
+      session.order = session.items.map(i => session.scope === 'study' ? `${i.chapterId}|${i.path}` : i.path);
+      if (session.currentIndex >= session.items.length || session.currentIndex < 0) {
+        session.currentIndex = Math.max(0, session.items.length - 1);
+      }
+      saveSession();
+      console.warn('[LTrainer] dropped unresolvable items on chapter', chapterId, dropped.length, 'matched', matched);
+    }
+    return { dropped };
+  }
+
+  async function startLine(index, opts) {
     const item = session.items[index];
     if (!item) return;
+    const targetChapter = item.chapterId || session.chapterId;
+    const prevChapter = currentItem ? (currentItem.chapterId || session.chapterId) : null;
+    if (targetChapter && analysis) {
+      const curInfo = studyInfo(analysis);
+      if (curInfo.chapterId !== targetChapter) {
+        setStatus(`Switching to chapter ${item.chapterName || ''}…`);
+        const ok = await switchChapter(targetChapter);
+        if (!ok) { setStatus('Could not switch chapter — try clicking the line again.'); return; }
+      }
+    }
+    ensureGamebookPlay(targetChapter);
+    patchGp();
+    // Remap this chapter's items onto the live tree before using any of
+    // their paths (PGN-gathered items carry synthetic paths).
+    const res = resolveChapterItems(targetChapter);
+    if (res.dropped.includes(item)) {
+      if (!session.items.length) {
+        setStatus('No trainable lines remain in this session.');
+        finishSession('ended');
+        showReport();
+        return;
+      }
+      let nxt = -1;
+      for (let off = 0; off < session.items.length; off++) {
+        const i = (index + off) % session.items.length;
+        if (!session.items[i].done) { nxt = i; break; }
+      }
+      if (nxt === -1) { finishSession('finished'); showReport(); return; }
+      setStatus(`Skipped ${res.dropped.length} line${res.dropped.length === 1 ? '' : 's'} no longer in “${item.chapterName || targetChapter}”.`);
+      startLine(nxt);
+      return;
+    }
+    index = session.items.indexOf(item);
+    if (prevChapter !== targetChapter) refreshLiveTreeSig();
     replaying = !!(opts && opts.replay);
     currentItem = item;
     session.currentIndex = index;
@@ -564,7 +747,6 @@
     if (!live) {
       // Saved session, not running: clicking a row resumes the session at
       // that line (and re-syncs the board to its start).
-      if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first.'); return; }
       session.status = 'active';
       refreshLiveTreeSig();
       if (it.done) {
@@ -581,7 +763,6 @@
       if (it.done) replayCurrentLine(); // clicking the just-finished line replays it
       return;
     }
-    if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first.'); return; }
     if (it.done) {
       // Going back to a completed line: unscored replay, score preserved.
       startLine(idx, { replay: true });
@@ -620,23 +801,223 @@
     refreshPanelStats();
   }
 
-  function startNewSession(onlyPaths) {
-    if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first (gamebook mode), then start.'); return; }
-    const info = studyInfo(analysis);
-    const lines = collectLines();
-    if (!lines.length) { setStatus('No variation lines found in this chapter.'); return; }
-    session = C.createSession({
-      studyId: info.studyId, chapterId: info.chapterId, chapterName: info.chapterName,
-      mode: settings.mode, orientation: info.orientation, rootPly: info.rootPly,
-      lines, onlyPaths,
-    });
-    loadedForChapter = `${session.studyId}/${session.chapterId}`;
+  /** Resolve due catalog entries for one chapter onto today's line paths. */
+  function resolveDuePathsForLines(entries, lines, orientation, rootPly) {
+    const bySans = new Map(lines.map(l => [l.nodes.map(n => n.san).join(' '), l.path]));
+    const byPath = new Map(lines.map(l => [l.path, l.path]));
+    const out = [];
+    for (const e of entries) {
+      const sk = e.sansKey || (e.sans ? e.sans.join(' ') : null);
+      let p = null;
+      if (sk && bySans.has(sk)) p = bySans.get(sk);
+      else if (byPath.has(e.path)) p = e.path;
+      else {
+        const cand = lines.find(l => e.path && l.path.length === e.path.length &&
+          l.path.slice(0, -4) === e.path.slice(0, -4) &&
+          C.labelFor(l, settings.mode, orientation, rootPly) === e.label);
+        if (cand) p = cand.path;
+      }
+      if (p) out.push(p);
+    }
+    return out;
+  }
+
+  /**
+   * Fast collection: one request to Lichess's whole-study PGN export
+   * yields every chapter's tree (with ChapterMode/Orientation/FEN tags).
+   * Items carry synthetic paths and are remapped onto the live tree by
+   * SAN sequence when their chapter is first visited (resolveChapterItems).
+   * Returns null when the export can't be used (fetch failure, missing
+   * chapters) so the caller can fall back to visiting chapters.
+   */
+  async function collectFromPgn(targets, dueEntries) {
+    const info0 = studyInfo(analysis);
+    const studyId = info0.studyId;
+    let text;
+    try {
+      const r = await fetch(`https://lichess.org/api/study/${studyId}.pgn`, { credentials: 'same-origin' });
+      if (!r.ok) return null;
+      text = await r.text();
+    } catch (e) { console.warn('[LTrainer] study PGN fetch failed', e); return null; }
+    let games;
+    try { games = C.parseStudyPgn(text); } catch (e) { console.warn('[LTrainer] study PGN parse failed', e); return null; }
+    const byChapter = new Map();
+    for (const g of games) if (g.chapterId) byChapter.set(g.chapterId, g);
+    if (targets.some(p => !byChapter.has(p.id))) {
+      console.warn('[LTrainer] study PGN missing chapters, falling back to visiting');
+      return null;
+    }
+    const allItems = [], chapterMetas = [];
+    let skippedNonLesson = 0;
+    for (const preview of targets) {
+      const g = byChapter.get(preview.id);
+      if (g.mode && g.mode !== 'gamebook') { skippedNonLesson++; continue; }
+      let lines = [];
+      try { lines = C.enumerateLeafLines(g.root, null); } catch (e) { lines = []; }
+      if (!lines.length || lines.every(l => !(l.nodes || []).length)) continue;
+      const orientation = g.orientation || preview.orientation || 'white';
+      const chapterName = preview.name || g.chapterName || info0.chapterName;
+      let onlyPaths;
+      if (dueEntries) {
+        const dueSans = new Set(dueEntries.filter(e => e.chapterId === preview.id)
+          .map(e => e.sansKey || (e.sans || []).join(' ')));
+        onlyPaths = lines.filter(l => dueSans.has(l.nodes.map(n => n.san).join(' '))).map(l => l.path);
+        if (!onlyPaths.length) continue;
+      }
+      const sub = C.createSession({
+        studyId, chapterId: preview.id, chapterName,
+        mode: settings.mode, orientation, rootPly: g.rootPly, lines, onlyPaths,
+      });
+      if (sub.items.length) {
+        chapterMetas.push({ chapterId: preview.id, chapterName, orientation, rootPly: g.rootPly });
+        allItems.push(...sub.items);
+      }
+    }
+    return { allItems, chapterMetas, skippedNonLesson, studyId };
+  }
+
+  /** Slow collection (fallback, and for targeted retrain sessions whose
+   *  line paths are live-tree paths): visit each chapter and read its
+   *  live tree. */
+  async function collectByVisiting(targets, onlyByChapter, dueEntries, startInfo) {
+    const allItems = [], chapterMetas = [];
+    let skippedNonLesson = 0;
+    let studyId = startInfo.studyId;
+    let chapNo = 0;
+    for (const preview of targets) {
+      const chapId = preview.id;
+      chapNo++;
+      if (studyInfo(analysis).chapterId !== chapId) {
+        setStatus(`Collecting lines (${chapNo}/${targets.length}) from “${preview.name || chapId}”…`);
+        const okSw = await switchChapter(chapId);
+        if (!okSw) continue;
+      }
+      ensureGamebookPlay(chapId);
+      const info = studyInfo(analysis);
+      studyId = info.studyId || studyId;
+      let lines = [];
+      try { lines = collectLines(); } catch (e) { lines = []; }
+      if (!lines.length || lines.every(l => !(l.nodes || []).length)) {
+        const ch = loadedChapterData(chapId);
+        if (ch && ch.gamebook === false) skippedNonLesson++;
+        continue;
+      }
+      const orientation = preview.orientation || info.orientation;
+      const rootPly = analysis.tree.root.ply;
+      const chapterName = preview.name || info.chapterName;
+      let onlyPaths = onlyByChapter ? onlyByChapter.get(chapId) : undefined;
+      if (dueEntries) {
+        onlyPaths = resolveDuePathsForLines(dueEntries.filter(e => e.chapterId === chapId), lines, orientation, rootPly);
+        if (!onlyPaths.length) continue;
+      }
+      const sub = C.createSession({
+        studyId, chapterId: chapId, chapterName,
+        mode: settings.mode, orientation, rootPly, lines, onlyPaths,
+      });
+      if (sub.items.length) {
+        chapterMetas.push({ chapterId: chapId, chapterName, orientation, rootPly });
+        allItems.push(...sub.items);
+      }
+    }
+    return { allItems, chapterMetas, skippedNonLesson, studyId };
+  }
+
+  /**
+   * Start a new session. Scope is settings.scope ('chapter' | 'study')
+   * unless the argument forces it:
+   *  - string[] paths: only those lines of the current chapter
+   *  - {chapterId,path}[]: only those lines (scope by span)
+   *  - {dueEntries}: only currently-due catalog entries, resolved per chapter
+   * Lines are gathered from the whole-study PGN export in one request
+   * (collectFromPgn); chapters are only switched to when one of their
+   * lines is reached, and items are remapped onto the live tree then
+   * (resolveChapterItems). PGN failures and targeted retrain sessions
+   * fall back to visiting chapters (collectByVisiting). Catalog/stats
+   * keys are chapter-scoped already, so scheduling is unaffected.
+   */
+  async function startNewSession(arg) {
+    if (!analysis || !analysis.study) { setStatus('Open a study chapter first.'); return; }
+    const startInfo = studyInfo(analysis);
+    if (!startInfo.studyId) { setStatus('Open a study chapter first.'); return; }
+    let onlyByChapter = null;
+    let forcedScope = null;
+    let dueEntries = null;
+    if (Array.isArray(arg) && arg.length && typeof arg[0] === 'object') {
+      onlyByChapter = new Map();
+      for (const o of arg) {
+        if (!o || !o.chapterId || !o.path) continue;
+        if (!onlyByChapter.has(o.chapterId)) onlyByChapter.set(o.chapterId, []);
+        onlyByChapter.get(o.chapterId).push(o.path);
+      }
+      forcedScope = onlyByChapter.size > 1 ? 'study' : 'chapter';
+    } else if (Array.isArray(arg)) {
+      onlyByChapter = new Map([[startInfo.chapterId, arg.slice()]]);
+      forcedScope = 'chapter';
+    } else if (arg && Array.isArray(arg.dueEntries)) {
+      dueEntries = arg.dueEntries;
+    }
+    const scope = forcedScope || settings.scope || 'chapter';
+    const study = analysis.study;
+    let previews = [];
+    try {
+      previews = (study.chapters && study.chapters.list && typeof study.chapters.list.all === 'function')
+        ? study.chapters.list.all() : [];
+    } catch (e) { previews = []; }
+    if (!previews.length) previews = [study.currentChapter()];
+    // Targeted retrain sessions name their chapters explicitly — those
+    // chapters are the targets even when the user is viewing another one.
+    const targets = onlyByChapter
+      ? previews.filter(p => onlyByChapter.has(p.id))
+      : scope === 'study' ? previews : previews.filter(p => p.id === startInfo.chapterId);
+    if (!targets.length) { setStatus('No chapters found in this study.'); return; }
+
+    // Gather lines: whole-study PGN export in one request when possible
+    // (no visiting chapters — each chapter is only switched to when one of
+    // its lines is reached, and items are remapped onto the live tree
+    // then). Targeted retrain sessions and PGN failures use the visiting
+    // collector.
+    let built = null;
+    if (!onlyByChapter) {
+      setStatus('Fetching study lines…');
+      built = await collectFromPgn(targets, dueEntries);
+    }
+    if (!built) built = await collectByVisiting(targets, onlyByChapter, dueEntries, startInfo);
+    const { allItems, chapterMetas, skippedNonLesson } = built;
+    let studyId = built.studyId || startInfo.studyId;
+    if (!allItems.length) {
+      setStatus(dueEntries ? 'No due lines found.' :
+        skippedNonLesson ? `No interactive-lesson (gamebook) chapters found here — ${skippedNonLesson} chapter${skippedNonLesson === 1 ? ' is' : 's are'} not in gamebook mode. In Lichess, edit the chapter${skippedNonLesson === 1 ? '' : 's'} and set the mode to Interactive lesson, then try again.` :
+        scope === 'study' ? 'No trainable lines with moves for your side found in this study.' :
+        'No variation lines found in this chapter.');
+      session = null;
+      return;
+    }
+    const items = C.fisherYates(allItems, Math.random);
+    session = {
+      version: 1,
+      studyId,
+      chapterId: targets[0].id,
+      chapterName: targets[0].name || startInfo.chapterName,
+      scope,
+      chapters: chapterMetas,
+      mode: settings.mode,
+      orientation: items[0].orientation,
+      rootPly: items[0].rootPly,
+      startedAt: Date.now(),
+      order: items.map(i => `${i.chapterId}|${i.path}`),
+      items,
+      currentIndex: 0,
+      status: 'active',
+    };
+    loadedForChapter = `${studyId}/${startInfo.chapterId}`;
     remappedKey = loadedForChapter;
-    if (!session.items.length) { setStatus('No lines with moves for your side (' + info.orientation + ') in this chapter.'); session = null; return; }
     saveSession();
     refreshLiveTreeSig();
-    startLine(0);
-    setStatus(`Session started: ${session.items.length} lines, shuffled.`);
+    await startLine(0);
+    setStatus((scope === 'study'
+      ? `Session started: ${items.length} lines across ${chapterMetas.length} chapters, shuffled.`
+      : `Session started: ${items.length} lines, shuffled.`) +
+      (skippedNonLesson ? ` ${skippedNonLesson} non-lesson chapter${skippedNonLesson === 1 ? '' : 's'} skipped.` : ''));
     renderControls();
   }
 
@@ -665,7 +1046,11 @@
     }
     let changed = false;
     const kept = [];
+    const curChapId = studyInfo(analysis).chapterId;
     for (const it of sess.items) {
+      // Whole-study sessions: only remap items belonging to the loaded chapter;
+      // other chapters' items are verified when those chapters are visited.
+      if (sess.scope === 'study' && (it.chapterId || sess.chapterId) !== curChapId) { kept.push(it); continue; }
       const sk = (it.sans || []).join(' ');
       let line = byPath.get(it.path) || (sk ? bySans.get(sk) : null) ||
         byPrefix.get(`${it.path.length}|${it.path.slice(0, -4)}`) || null;
@@ -697,8 +1082,14 @@
     session = null;
     currentItem = null;
     if (!info.studyId || !info.chapterId) return;
+    let savedKey = sessionKey(info.studyId, info.chapterId);
     try {
-      const saved = await storage('get', sessionKey(info.studyId, info.chapterId));
+      let saved = await storage('get', savedKey);
+      if (!saved) {
+        const sk = studySessionKey(info.studyId);
+        const s2 = await storage('get', sk);
+        if (s2 && s2.scope === 'study') { saved = s2; savedKey = sk; }
+      }
       if (saved && saved.version === 1 && Array.isArray(saved.items)) {
         session = saved;
         backfillLabels(session);
@@ -708,7 +1099,7 @@
     // bug): discard it and its storage key rather than showing a phantom
     // "press Resume" state with no Resume button.
     if (session && Array.isArray(session.items) && !session.items.length) {
-      storage('remove', sessionKey(info.studyId, info.chapterId)).catch(() => {});
+      storage('remove', savedKey).catch(() => {});
       session = null;
     }
     renderControls();
@@ -721,7 +1112,6 @@
 
   function resumeSession() {
     if (!session) return;
-    if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first.'); return; }
     session.status = 'active';
     let idx = session.items.findIndex((it, i) => i >= (session.currentIndex || 0) && !it.done);
     if (idx === -1) idx = session.items.findIndex(it => !it.done);
@@ -737,7 +1127,6 @@
    *  already scheduled are kept. */
   function restartSession() {
     if (!session || session.status !== 'active') return;
-    if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first.'); return; }
     for (const it of session.items) {
       it.results = {};
       it.done = false;
@@ -809,13 +1198,20 @@
       .hint { font-size:11px; color:#9a958f; margin-top:6px; }
     </style>
     <div class="panel" id="panel">
-      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 2</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
+      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 7</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
       <div class="body" id="mainBody">
         <div class="row">
           <label for="modeSel">Start lines:</label>
           <select id="modeSel">
             <option value="full">from move 1</option>
             <option value="branch">from branch point</option>
+          </select>
+        </div>
+        <div class="row">
+          <label for="scopeSel">Session scope:</label>
+          <select id="scopeSel">
+            <option value="chapter">this chapter only</option>
+            <option value="study">whole study (all chapters)</option>
           </select>
         </div>
         <div class="row" id="controls"></div>
@@ -851,6 +1247,7 @@
   const panelEl = $('#panel');
   $('#head').addEventListener('click', () => panelEl.classList.toggle('collapsed'));
   const modeSel = $('#modeSel');
+  const scopeSel = $('#scopeSel');
   /**
    * Recompute start position / move counts for lines that have not been
    * started yet, when the start-mode setting changes mid-session. The
@@ -859,18 +1256,32 @@
    * Returns how many upcoming lines were recomputed.
    */
   function applyModeToUpcomingItems(mode) {
-    if (!session || !analysis || !analysis.tree) return 0;
-    const linesByPath = new Map(collectLines().map(l => [l.path, l]));
-    const rootPly = analysis.tree.root.ply;
+    if (!session) return 0;
+    let linesByPath = null;
+    const getLineLike = it => {
+      if (it.nodes && it.nodes.length) {
+        return { nodes: it.nodes, divergenceDepth: it.divergenceDepth, lastDivergenceDepth: it.lastDivergenceDepth };
+      }
+      // Legacy item without stored nodes: resolve on its own chapter if we're on it.
+      if (analysis && analysis.tree) {
+        const itemChap = it.chapterId || session.chapterId;
+        if (studyInfo(analysis).chapterId === itemChap) {
+          if (!linesByPath) linesByPath = new Map(collectLines().map(l => [l.path, l]));
+          return linesByPath.get(it.path) || null;
+        }
+      }
+      return null;
+    };
     let changed = 0;
     const kept = [];
     for (const it of session.items) {
       const eligible = it !== currentItem && !it.done && Object.keys(it.results).length === 0;
       if (eligible) {
-        const line = linesByPath.get(it.path);
+        const line = getLineLike(it);
         if (line) {
           it.startPath = C.startPathFor(line, mode);
-          it.userPositions = C.userMovePositions(line, mode, session.orientation, rootPly);
+          it.userPositions = C.userMovePositions(line, mode, it.orientation || session.orientation,
+            it.rootPly !== undefined && it.rootPly !== null ? it.rootPly : (analysis && analysis.tree ? analysis.tree.root.ply : 0));
           it.totalUserMoves = it.userPositions.length;
           changed++;
           if (it.totalUserMoves === 0) continue; // no moves for the user from here: drop the line
@@ -900,6 +1311,14 @@
     setStatus(changed
       ? `Start-at changed to ${label} — ${changed} upcoming line${changed === 1 ? '' : 's'} updated (current line unchanged).`
       : `Start-at setting saved: ${label}.`);
+  });
+
+  scopeSel.addEventListener('change', () => {
+    settings.scope = scopeSel.value;
+    saveSettings();
+    setStatus(settings.scope === 'study'
+      ? 'Scope saved: whole study — applies to new sessions.'
+      : 'Scope saved: this chapter only — applies to new sessions.');
   });
 
   function setHidden(h, save) {
@@ -981,7 +1400,43 @@
       }
       if (origBtnIcon !== null && btn.dataset.icon !== origBtnIcon) btn.dataset.icon = origBtnIcon;
     }
+    // Lichess's native "Next chapter" button would jump to the next
+    // chapter in study order, fighting the trainer's shuffled queue.
+    // It only belongs in the native end-of-chapter view of a finished
+    // chapter-scope session. Suppress it (a) while a session is live at
+    // a line end — "Next line" is the only advance there — and (b) for
+    // the whole-study scope always, where "next chapter in the study"
+    // is meaningless. Restored otherwise (no session / finished
+    // chapter-scope session).
+    const nextBtn = document.querySelector('.gamebook .feedback.end button.next');
+    if (nextBtn) {
+      const suppressNextChapter = !!session && (session.scope === 'study' ||
+        (sessionActive() && awaitingAdvance));
+      if (suppressNextChapter) {
+        if (nextBtn.style.display !== 'none') nextBtn.style.display = 'none';
+      } else if (nextBtn.style.display === 'none') {
+        nextBtn.style.display = '';
+      }
+    }
   }
+  // The native end-of-line button (relabeled "Next line" during a session)
+  // is hardwired by Lichess to jump to the root position first
+  // (userJump('') + redraw); our deferred advance then jumps again —
+  // flashing the start position, painfully slow-looking when the next
+  // line is in another chapter. Intercept that click in the capture
+  // phase while a trainer advance is pending and go straight to the
+  // next line (advanceToNext/startLine jumps once, to the destination).
+  document.addEventListener('click', ev => {
+    if (!sessionActive() || !awaitingAdvance) return;
+    const t = ev.target;
+    const btn = t && typeof t.closest === 'function' &&
+      t.closest('.gamebook .feedback.end button.retry');
+    if (!btn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    awaitingAdvance = false; // consume now: guards against double-clicks mid-switch
+    advanceToNext();
+  }, true);
   let relabelQueued = false;
   const octoObserver = new MutationObserver(() => {
     if (relabelQueued) return;
@@ -1001,10 +1456,10 @@
     const box = $('#controls');
     if (!box) return;
     const live = !!(session && session.status === 'active' && currentItem);
-    const duePaths = live ? [] : duePathsForChapter();
+    const dueEntries = live ? [] : dueEntriesForScope();
     const sig = session
-      ? `${session.status}|${session.currentIndex}|${session.items.filter(i => i.done).length}|${live ? 'live' : 'idle'}|due=${duePaths.length}`
-      : `none|due=${duePaths.length}`;
+      ? `${session.status}|${session.currentIndex}|${session.items.filter(i => i.done).length}|${live ? 'live' : 'idle'}|due=${dueEntries.length}`
+      : `none|due=${dueEntries.length}`;
     if (!force && sig === controlsSignature) return;
     controlsSignature = sig;
     // A saved session with status 'active' is NOT live after a page reload
@@ -1015,7 +1470,7 @@
     if (!live) {
       html += '<button id="btnStart">▶ Start shuffled session</button>';
       if (resumable || hasSaved) html += '<button id="btnResume" class="secondary">Resume saved</button>';
-      if (duePaths.length) html += `<button id="btnReview" class="secondary">⏰ Review ${duePaths.length} due</button>`;
+      if (dueEntries.length) html += `<button id="btnReview" class="secondary">⏰ Review ${dueEntries.length} due</button>`;
     } else {
       html += '<button id="btnNext" class="secondary">Next line ⟶</button>';
       html += '<button id="btnReplay" class="secondary">↺ Replay line</button>';
@@ -1027,7 +1482,7 @@
     const on = (id, fn) => { const el = box.querySelector('#' + id); if (el) el.addEventListener('click', fn); };
     on('btnStart', () => startNewSession(null));
     on('btnResume', () => resumeSession());
-    on('btnReview', () => startNewSession(duePathsForChapter()));
+    on('btnReview', () => startNewSession({ dueEntries: dueEntriesForScope() }));
     on('btnNext', () => { finishCurrentIfAtEnd(); advanceToNext(); });
     on('btnReplay', () => replayCurrentLine());
     on('btnRestart', () => {
@@ -1060,7 +1515,7 @@
     }
     const st = C.overallStats(session);
     let txt = `<b>${st.completedLines}/${st.totalLines}</b> lines done · weighted <b>${st.weighted}%</b> · mean <b>${st.mean}%</b>`;
-    const due = duePathsForChapter().length;
+    const due = dueEntriesForScope().length;
     if (due && !(session.status === 'active' && currentItem)) txt += `<br>⏰ <b>${due}</b> line${due === 1 ? '' : 's'} due for review`;
     if (currentItem && !currentItem.done) {
       txt += `<br>Current line: ${C.itemCorrect(currentItem)}/${C.itemAttempted(currentItem)} so far (${C.itemPct(currentItem)}% of line)`;
@@ -1103,7 +1558,7 @@
       .filter(i => i.done)
       .sort((a, b) => a.pct - b.pct)
       .map(it => {
-        const e = catalog[catalogKeyFor(session.studyId, session.chapterId, it.path)];
+        const e = catalog[catalogKeyFor(session.studyId, it.chapterId || session.chapterId, it.path)];
         if (!e) return null;
         const when = e.dueAt <= now
           ? 'due now — back in your review pool'
@@ -1130,7 +1585,7 @@
     const below = session.items
       .filter(i => i.done && i.pct < 100)
       .sort((a, b) => (a.pct - b.pct) || (b.totalUserMoves - a.totalUserMoves));
-    reviewPaths = below.map(i => i.path);
+    reviewPaths = below.map(i => ({ chapterId: i.chapterId || session.chapterId, path: i.path }));
     const titleEl = $('#revTitle');
     if (titleEl) titleEl.textContent = below.length ? `Retrain ${below.length} line${below.length === 1 ? '' : 's'} below 100%` : 'Retrain lines';
     const trainAll = $('#revTrainAll');
@@ -1140,10 +1595,10 @@
       return;
     }
     const rowFor = it => {
-      const e = catalog[catalogKeyFor(session.studyId, session.chapterId, it.path)];
+      const e = catalog[catalogKeyFor(session.studyId, it.chapterId || session.chapterId, it.path)];
       const due = e && e.dueAt <= now ? '<span class="cnt">due now</span>' : '';
       const title = `${C.lineLabel(it)} · ${it.totalUserMoves} moves · ${it.pct}% (${C.itemCorrect(it)}/${it.totalUserMoves}) — click to retrain`;
-      return `<li class="clickable" data-path="${esc(it.path)}"><span class="pct ${pctClass(it.pct)}">${it.pct}%</span><span class="lab" title="${esc(title)}">${esc(C.lineLabel(it))}</span><span class="cnt">${it.totalUserMoves} moves</span>${due}</li>`;
+      return `<li class="clickable" data-path="${esc(it.path)}" data-chapter="${esc(it.chapterId || session.chapterId)}"><span class="pct ${pctClass(it.pct)}">${it.pct}%</span><span class="lab" title="${esc(title)}">${esc(C.lineLabel(it))}</span><span class="cnt">${it.totalUserMoves} moves</span>${due}</li>`;
     };
     const dueNow = below.filter(i => i.pct < 50);
     const rest = below.filter(i => i.pct >= 50);
@@ -1154,7 +1609,7 @@
     box.querySelectorAll('li.clickable').forEach(el => {
       el.addEventListener('click', () => {
         hideReviewScreen();
-        startNewSession([el.dataset.path]);
+        startNewSession([{ chapterId: el.dataset.chapter, path: el.dataset.path }]);
       });
     });
   }
@@ -1172,12 +1627,19 @@
     const key = `${info.studyId}/${info.chapterId}`;
     if (key !== lastChapterKey) {
       lastChapterKey = key;
-      unpatchGp();
-      session = null;
-      currentItem = null;
-      relabelPlayAgain();
-      remappedKey = null;
-      await loadSessionForChapter(info);
+      const liveStudy = session && session.scope === 'study' && session.status === 'active';
+      if (liveStudy) {
+        // Programmatic switch (or manual excursion) during a whole-study
+        // session: keep the session; remap retry below handles this chapter.
+        remappedKey = null;
+      } else {
+        unpatchGp();
+        session = null;
+        currentItem = null;
+        relabelPlayAgain();
+        remappedKey = null;
+        await loadSessionForChapter(info);
+      }
     }
     // Remap the saved session once the tree has actually loaded (the first
     // poll can race Lichess's chapter-data load with an empty tree).
@@ -1186,10 +1648,23 @@
         if (collectLines().length) { backfillLabels(session); remappedKey = key; }
       } catch (e) { /* transient states during load */ }
     }
-    if (session && session.status === 'active' && currentItem) patchGp();
+    // Manual chapter switch during a whole-study session: follow the user
+    // to the first unfinished line of this chapter (programmatic switches
+    // are marked via expectingChapterId and handled by startLine).
+    if (session && session.scope === 'study' && session.status === 'active' && currentItem &&
+        expectingChapterId !== info.chapterId &&
+        info.chapterId !== (currentItem.chapterId || session.chapterId)) {
+      let idx = session.items.findIndex((it, ix) => ix !== session.currentIndex &&
+        (it.chapterId || session.chapterId) === info.chapterId && !it.done);
+      if (idx === -1) idx = session.items.findIndex(it => (it.chapterId || session.chapterId) === info.chapterId);
+      if (idx >= 0) jumpToLine(idx);
+    }
+    const liveHere = session && session.status === 'active' && currentItem &&
+      (currentItem.chapterId || session.chapterId) === info.chapterId;
+    if (liveHere) patchGp();
     else if (session) { /* keep panel state; do not patch */ }
     // Live tree-change detection (chapter edited mid-session).
-    if (session && session.status === 'active' && currentItem) {
+    if (liveHere) {
       try {
         const linesNow = liveLines();
         const sigNow = treeSignature(linesNow);
@@ -1215,6 +1690,7 @@
     await loadSettings();
     await loadCatalog();
     modeSel.value = settings.mode;
+    scopeSel.value = settings.scope || 'chapter';
     setHidden(!!settings.hidden);
     setInterval(poll, 600);
     poll();
@@ -1224,7 +1700,7 @@
     getSession: () => session,
     getAnalysis: () => analysis,
     startNewSession, resumeSession, showReport,
-    getCatalog: () => catalog, duePathsForChapter, getStats: () => lineStats,
+    getCatalog: () => catalog, dueEntriesForScope, getStats: () => lineStats,
     getLiveTreeSig: () => liveTreeSig, treeSignatureNow: () => { try { return treeSignature(liveLines()); } catch (e) { return 'ERR ' + e; } },
   };
 })();

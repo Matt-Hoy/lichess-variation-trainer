@@ -42,6 +42,11 @@
     <label><input type="radio" name="schedulePerfect" value="lapsed"> Only after a miss — track lines you've missed at least once; later 100%s then schedule normally.</label>
     <label><input type="radio" name="schedulePerfect" value="always"> Always — every completed line is scheduled, including perfect ones.</label>
   </fieldset>
+  <fieldset>
+    <legend>Session scope (also in the panel)</legend>
+    <label><input type="radio" name="scope" value="chapter"> This chapter only — one chapter per session.</label>
+    <label><input type="radio" name="scope" value="study"> Whole study — lines from every chapter of the study in one shuffled session (handy for FEN/puzzle chapters).</label>
+  </fieldset>
   <p class="saved" id="saved"></p>
   <p>Scoring: only your first attempt at each move counts. “View the solution” and
      wrong moves count as a miss for that move; the line then continues.</p>

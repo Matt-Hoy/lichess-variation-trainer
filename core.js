@@ -160,6 +160,10 @@
       const userPositions = userMovePositions(line, mode, orientation, rootPly);
       return {
         path,
+        chapterId,
+        nodes: line.nodes,
+        orientation,
+        rootPly,
         startPath: startPathFor(line, mode),
         sans: line.nodes.map(n => n.san),
         divergenceDepth: line.divergenceDepth,
@@ -467,6 +471,100 @@
     return out;
   }
 
+  /** Ply of a FEN's root position (white to move at move 1 -> 0). */
+  function rootPlyFromFen(fen) {
+    if (!fen) return 0;
+    const parts = String(fen).trim().split(/\s+/);
+    const full = parseInt(parts[5] || '1', 10);
+    const m = Number.isFinite(full) && full > 0 ? full : 1;
+    return (m - 1) * 2 + (parts[1] === 'b' ? 1 : 0);
+  }
+
+  /**
+   * Parse a Lichess whole-study PGN export into per-chapter synthetic
+   * trees compatible with enumerateLeafLines (every node stamped
+   * `gamebook: {}` so isPermanent passes; ids are synthetic and are
+   * remapped onto the live tree by SAN sequence when the chapter is
+   * visited). Lichess tags each game with ChapterURL (embeds the chapter
+   * id), ChapterName, ChapterMode, Orientation and, for FEN chapters,
+   * SetUp/FEN. Returns [{headers, chapterId, chapterName, mode,
+   * orientation, fen, rootPly, root}].
+   */
+  function parseStudyPgn(text) {
+    const gamesRaw = [];
+    let headers = null, moveLines = [], started = false;
+    const flush = () => {
+      if (headers) gamesRaw.push({ headers, movetext: moveLines.join('\n') });
+      headers = null; moveLines = []; started = false;
+    };
+    for (const line of String(text || '').split(/\r?\n/)) {
+      const hm = line.match(/^\[([A-Za-z0-9_]+)\s+"(.*)"\]\s*$/);
+      if (hm && started) flush();
+      if (hm) { if (!headers) headers = {}; headers[hm[1]] = hm[2]; }
+      else if (headers) { started = true; moveLines.push(line); }
+    }
+    flush();
+
+    const IDCH = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    return gamesRaw.map(({ headers: h, movetext }) => {
+      const fen = h.FEN || '';
+      const rootPly = rootPlyFromFen(fen);
+      const root = { id: '', san: '', ply: rootPly, uci: '', children: [], gamebook: {} };
+      // Tokenize movetext: parens are structural; comments/NAGs/move
+      // numbers/results carry no moves.
+      const tokens = [];
+      let i = 0;
+      while (i < movetext.length) {
+        const c = movetext[i];
+        if (c === '{') { const j = movetext.indexOf('}', i); i = j === -1 ? movetext.length : j + 1; continue; }
+        if (c === ';') { const j = movetext.indexOf('\n', i); i = j === -1 ? movetext.length : j + 1; continue; }
+        if (/\s/.test(c)) { i++; continue; }
+        if (c === '(' || c === ')') { tokens.push(c); i++; continue; }
+        let j = i;
+        while (j < movetext.length && !/[\s(){};]/.test(movetext[j])) j++;
+        let tok = movetext.slice(i, j);
+        i = j;
+        if (tok.startsWith('$')) continue;                       // NAG
+        if (/^(1-0|0-1|1\/2-1\/2|\*)$/.test(tok)) continue;      // result
+        tok = tok.replace(/^\d+\.+/, '');                        // "3." / "3..." prefix
+        if (!tok || tok === '...') continue;
+        tokens.push(tok);
+      }
+      let counter = 0;
+      const nextId = () => IDCH[counter % 62] + IDCH[Math.floor(counter++ / 62) % 62];
+      let p = 0;
+      // Recursive descent: a sequence's moves chain from `startNode`.
+      // The first move inside a variation appends (it's an alternative);
+      // mainline-continuation moves insert at children[0] so the parsed
+      // tree keeps Lichess's mainline-first child order.
+      const parseSeq = (startNode, isVariation) => {
+        let cur = startNode;
+        let first = true;
+        while (p < tokens.length) {
+          const tok = tokens[p];
+          if (tok === ')') { p++; return; }
+          if (tok === '(') { p++; parseSeq(cur, true); first = false; continue; }
+          const node = { id: nextId(), san: tok, ply: cur.ply + 1, uci: '', children: [], gamebook: {} };
+          if (first && isVariation) cur.children.push(node);
+          else cur.children.unshift(node);
+          cur = node;
+          first = false;
+          p++;
+        }
+      };
+      parseSeq(root, false);
+      const urlMatch = (h.ChapterURL || '').match(/\/study\/[^/]+\/([^/\s]+)/);
+      return {
+        headers: h,
+        chapterId: urlMatch ? urlMatch[1] : null,
+        chapterName: h.ChapterName || null,
+        mode: h.ChapterMode || null,
+        orientation: h.Orientation || null,
+        fen, rootPly, root,
+      };
+    });
+  }
+
   const api = {
     isPermanent, visibleChildrenOf, plyColor, moverColor,
     enumerateLeafLines, startPathFor, userMovePositions,
@@ -476,6 +574,7 @@
     newLineStats, recordLineStats, accuracyOf,
     entrySansKey, entriesMatch, mergeCatalogs, mergeStats, mergeSessions,
     overallStats, lineLabel, formatReport,
+    rootPlyFromFen, parseStudyPgn,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

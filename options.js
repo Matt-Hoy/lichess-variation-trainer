@@ -9,6 +9,8 @@ async function load() {
   document.querySelectorAll('input[name="mode"]').forEach(r => { r.checked = r.value === mode; });
   const sp = ['never', 'lapsed', 'always'].includes(s.schedulePerfect) ? s.schedulePerfect : 'never';
   document.querySelectorAll('input[name="schedulePerfect"]').forEach(r => { r.checked = r.value === sp; });
+  const scopeVal = s.scope === 'study' ? 'study' : 'chapter';
+  document.querySelectorAll('input[name="scope"]').forEach(r => { r.checked = r.value === scopeVal; });
   const so = s.statsOpen || {};
   [['statsWeak', 'weak'], ['statsStrong', 'strong'], ['statsMissed', 'missed']].forEach(([id, key]) => {
     const el = document.getElementById(id);
@@ -27,6 +29,9 @@ document.querySelectorAll('input[name="mode"]').forEach(r => {
 });
 document.querySelectorAll('input[name="schedulePerfect"]').forEach(r => {
   r.addEventListener('change', () => save({ schedulePerfect: r.value }));
+});
+document.querySelectorAll('input[name="scope"]').forEach(r => {
+  r.addEventListener('change', () => save({ scope: r.value }));
 });
 [['statsWeak', 'weak'], ['statsStrong', 'strong'], ['statsMissed', 'missed']].forEach(([id]) => {
   const el = document.getElementById(id);

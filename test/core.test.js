@@ -196,6 +196,53 @@ const sessB = { 'ltrainer.session.S/C1': { startedAt: 5, items: [{ done: true },
 const mergedSess = C.mergeSessions(sessA, sessB);
 assert.strictEqual(mergedSess['ltrainer.session.S/C1'].items.filter(i => i.done).length, 2, 'session with more completed lines wins');
 
+/* ---- study PGN parsing (whole-study fast collection) ---- */
+const pgnText = [
+  '[Event "My Repertoire With White: 1. Scotch Game"]',
+  '[ChapterName "1. Scotch Game"]',
+  '[ChapterURL "https://lichess.org/study/9UL2R3ZA/nZA20p4j"]',
+  '[Orientation "white"]',
+  '[ChapterMode "gamebook"]',
+  '',
+  '1. e4 e5 2. Nf3 Nc6 3. d4 (3... d5 4. Nxe5 dxe4 {a comment (with parens)} 5. e5) exd4 4. Nxd4 Nxd4 5. Qxd4 *',
+  '',
+  '[Event "Tactics: mate"]',
+  '[ChapterName "mate in 2"]',
+  '[ChapterURL "https://lichess.org/study/9UL2R3ZA/aaaaBBBB"]',
+  '[Orientation "black"]',
+  '[ChapterMode "gamebook"]',
+  '[SetUp "1"]',
+  '[FEN "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 3 3"]',
+  '',
+  '3... Nf6 (3... d6) 4. Bb5 *',
+].join('\n');
+const games = C.parseStudyPgn(pgnText);
+assert.strictEqual(games.length, 2, 'two PGN games parsed');
+assert.strictEqual(games[0].chapterId, 'nZA20p4j', 'chapter id from ChapterURL');
+assert.strictEqual(games[0].mode, 'gamebook');
+assert.strictEqual(games[1].orientation, 'black');
+assert.strictEqual(games[1].rootPly, 5, 'FEN root ply: move 3, black to move');
+assert.strictEqual(C.rootPlyFromFen('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1'), 1);
+const pgnLines = C.enumerateLeafLines(games[0].root, null);
+assert.strictEqual(pgnLines.length, 2, 'PGN tree yields mainline + variation leaves');
+assert.deepStrictEqual(pgnLines.map(l => l.nodes.map(n => n.san).join(' ')).sort(), [
+  'e4 e5 Nf3 Nc6 d4 d5 Nxe5 dxe4 e5',
+  'e4 e5 Nf3 Nc6 d4 exd4 Nxd4 Nxd4 Qxd4',
+], 'PGN leaf SAN sequences');
+const mainPgn = pgnLines.find(l => l.nodes.map(n => n.san).includes('exd4'));
+assert.strictEqual(mainPgn.divergenceDepth, 0, 'mainline leaf divergence 0 (mainline child kept first despite variation appearing first)');
+const varPgn = pgnLines.find(l => l.nodes.map(n => n.san).includes('d5'));
+assert.strictEqual(varPgn.lastDivergenceDepth, 5, 'variation diverges after 3.d4');
+assert.strictEqual(C.labelFor(varPgn, 'full', 'white', 0), '3...d5');
+assert.strictEqual(C.userMovePositions(varPgn, 'full', 'white', 0).length, 5, 'white moves in variation from move 1');
+const fenSub = C.createSession({
+  studyId: '9UL2R3ZA', chapterId: 'aaaaBBBB', chapterName: 'mate in 2', mode: 'full',
+  orientation: 'black', rootPly: games[1].rootPly,
+  lines: C.enumerateLeafLines(games[1].root, null),
+});
+assert.strictEqual(fenSub.items.length, 2, 'FEN chapter: both leaves trainable for black');
+assert.ok(fenSub.items.every(i => i.totalUserMoves >= 1), 'FEN chapter user moves counted');
+
 console.log('core.test.js: all assertions passed');
 console.log('--- sample report ---');
 console.log(report);

@@ -1,11 +1,43 @@
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>mock lichess</title></head>
 <body><pre id="result">RUNNING</pre>
-<div class="gamebook"><div class="feedback end"><button class="retry" type="button"><span>Play again</span></button></div></div>
+<div class="gamebook"><div class="feedback end"><button class="next" type="button"><span>Next chapter</span></button><button class="retry" type="button"><span>Play again</span></button></div></div>
 <script>
 /* ---- storage bridge mock (stands in for content.js) ---- */
 const store = {};
 window.confirm = () => true; // auto-accept extension confirm dialogs in test
+/* Whole-study PGN export stub (one request for all chapters). The movetext
+ * mirrors the mock trees below; CHAP3 is a normal-mode chapter. */
+const MOCK_PGN = [
+  '[Event "S: 1. Scotch Game"]',
+  '[ChapterName "1. Scotch Game"]',
+  '[ChapterURL "https://lichess.org/study/STUDY/CHAP"]',
+  '[Orientation "white"]',
+  '[ChapterMode "gamebook"]',
+  '',
+  '1. e4 e5 2. Nf3 Nc6 3. d4 (3... d5 4. Nxe5) exd4 4. Nxd4 Nxd4 5. Qxd4 c5 6. Qe3 *',
+  '',
+  '[Event "S: Tactics 1"]',
+  '[ChapterName "Tactics 1"]',
+  '[ChapterURL "https://lichess.org/study/STUDY/CHAP2"]',
+  '[Orientation "white"]',
+  '[ChapterMode "gamebook"]',
+  '',
+  '1. d4 d5 (2. Nf3) 2. c4 *',
+  '',
+  '[Event "S: Normal chapter"]',
+  '[ChapterName "Normal chapter"]',
+  '[ChapterURL "https://lichess.org/study/STUDY/CHAP3"]',
+  '[Orientation "white"]',
+  '[ChapterMode "normal"]',
+  '',
+  '1. e4 e5 *',
+  '',
+].join('\n');
+window.fetch = async url => {
+  if (String(url).includes('/api/study/')) return { ok: true, text: async () => MOCK_PGN };
+  throw new Error('unexpected fetch ' + url);
+};
 document.querySelector('.gamebook .feedback.end button.retry').dataset.icon = '\ue078'; // Lichess Reload glyph
 window.addEventListener('message', ev => {
   const d = ev.data;
@@ -35,17 +67,39 @@ const nf3 = n('Ng', 'Nf3', 'g1f3', 3, [nc6]);
 const e5 = n('e7', 'e5', 'e7e5', 2, [nf3]);
 const e4 = n('e2', 'e4', 'e2e4', 1, [e5]);
 const root = { id: '', ply: 0, fen: 'root fen', children: [e4], gamebook: {} };
+/* second mock chapter (tactics): 1.d4 d5 { 2.c4 | 2.Nf3 } */
+const c4leaf = n('c2', 'c4', 'c2c4', 3);
+const nf3leaf = n('g1', 'Nf3', 'g1f3', 3);
+const d5b = n('d7', 'd5', 'd7d5', 2, [c4leaf, nf3leaf]);
+const d4root = n('d2', 'd4', 'd2d4', 1, [d5b]);
+const root2 = { id: '', ply: 0, fen: 'root2 fen', children: [d4root], gamebook: {} };
+/* third mock chapter: a plain (non-lesson) chapter — never gets a gamebook
+ * controller or node stamps, whatever the trainer does */
+const e4x = n('e2', 'e4', 'e2e4', 1);
+const root3 = { id: '', ply: 0, fen: 'root3 fen', children: [e4x], gamebook: {} };
+function walkNodes(r, fn) { fn(r); (r.children || []).forEach(c => walkNodes(c, fn)); }
+function unstamp(r) { walkNodes(r, nd => { delete nd.gamebook; }); }
+function stampAll(r) { walkNodes(r, nd => { nd.gamebook = {}; }); }
+/* CHAP2 starts as an owner's gamebook chapter not yet put in play mode:
+ * no controller, unstamped nodes, until setGamebookOverride('play'). */
+let chap2Playing = false;
+unstamp(root2);
+unstamp(root3);
 
-function nodeAtPath(path) {
-  let node = root;
-  for (let i = 0; i < path.length; i += 2) {
-    const seg = path.slice(i, i + 2);
-    const child = (node.children || []).find(c => c.id === seg);
-    if (!child) return node;
-    node = child;
-  }
-  return node;
+function makeNodeAtPath(r) {
+  return function (path) {
+    let node = r;
+    for (let i = 0; i < path.length; i += 2) {
+      const seg = path.slice(i, i + 2);
+      const child = (node.children || []).find(c => c.id === seg);
+      if (!child) return node;
+      node = child;
+    }
+    return node;
+  };
 }
+const nodeAtPath = makeNodeAtPath(root);
+const nodeAtPath2 = makeNodeAtPath(root2);
 
 const gp = {
   state: null,
@@ -54,17 +108,51 @@ const gp = {
   isMyMove() { return A.node.ply % 2 === 0; }, // white to move on even ply; orientation white
 };
 
+const gp2 = {
+  state: null,
+  makeState() { this.state = { feedback: 'play', showHint: false, init: false }; },
+  next() {}, retry() {}, solution() {}, redraw() {},
+  isMyMove() { return A.node.ply % 2 === 0; },
+};
+let curChapId = 'CHAP';
+const previews = new Map([
+  ['CHAP', { id: 'CHAP', name: '1. Scotch Game', orientation: 'white' }],
+  ['CHAP2', { id: 'CHAP2', name: 'Tactics 1', orientation: 'white' }],
+  ['CHAP3', { id: 'CHAP3', name: 'Normal chapter', orientation: 'white' }],
+]);
+const nodeAtPath3 = makeNodeAtPath(root3);
+const trees = { CHAP: { root, nodeAtPath }, CHAP2: { root: root2, nodeAtPath: nodeAtPath2 }, CHAP3: { root: root3, nodeAtPath: nodeAtPath3 } };
+const gps = { CHAP: gp, CHAP2: gp2, CHAP3: undefined };
+
 const A = {
-  study: { data: { id: 'STUDY' }, currentChapter: () => ({ id: 'CHAP', name: '1. Scotch Game' }) },
+  study: {
+    data: { id: 'STUDY', get chapter() { return { id: curChapId, gamebook: curChapId !== 'CHAP3' }; } },
+    chapters: { list: { all: () => [...previews.values()], get: id => previews.get(id) } },
+    currentChapter: () => previews.get(curChapId),
+    setChapter: async id => {
+      if (!previews.has(id)) return false;
+      curChapId = id;
+      A.tree = trees[id];
+      A.path = '';
+      A.node = trees[id].root;
+      // CHAP3's reload promise never settles (Lichess throttles reloads;
+      // a queued call can lag indefinitely) — the trainer must not block on it.
+      if (id === 'CHAP3') return new Promise(() => {});
+      return true;
+    },
+    setGamebookOverride: o => {
+      if (o === 'play' && curChapId === 'CHAP2') { chap2Playing = true; stampAll(root2); }
+    },
+  },
   data: { orientation: 'white' },
   tree: { root, nodeAtPath },
   node: root, path: '',
   visibleChildren: node => (node.children || []).filter(k => !k.comp),
   chessground: { shapes: null, setShapes(s) { this.shapes = s; } },
-  gamebookPlay: () => gp,
+  gamebookPlay: () => (curChapId === 'CHAP2' && !chap2Playing) ? undefined : gps[curChapId],
   // Mimic Lichess: onJump/makeState only when path changed; showGround (chessground config) always runs at jump end.
-  userJump(p) { const changed = p !== this.path; this.path = p; this.node = nodeAtPath(p); if (changed) gp.makeState(); this.showGround(); },
-  showGround() { this._movable = gp.state && gp.state.feedback; },
+  userJump(p) { const changed = p !== this.path; this.path = p; this.node = this.tree.nodeAtPath(p); const g = this.gamebookPlay(); if (changed && g) g.makeState(); this.showGround(); },
+  showGround() { const g = this.gamebookPlay(); this._movable = g && g.state && g.state.feedback; },
 };
 window.site = { analysis: A };
 
@@ -192,7 +280,9 @@ async function main() {
   ok(stEntry && stEntry.completions === 1 && stEntry.correctMoves === 4 && stEntry.misses === 2, 'lifetime stats recorded (4/6 correct, 2 misses)');
   ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('scheduled for review'), 'completion status confirms verified scheduling');
   const endBtn = document.querySelector('.gamebook .feedback.end button.retry');
+  endBtn.addEventListener('click', () => A.userJump('')); // native Play Again handler (root jump)
   ok(endBtn.textContent.trim() === 'Next line' && endBtn.dataset.icon === '\ue025', 'native button relabeled Next line with play-triangle icon');
+  ok(document.querySelector('.gamebook .feedback.end button.next').style.display === 'none', 'native Next chapter button hidden while session live at line end');
   // Review screen: opens in-panel listing the imperfect line; Back returns.
   window.__LTrainer.showReport();
   await sleep(60);
@@ -212,7 +302,7 @@ async function main() {
   modeSel.value = 'full';
   modeSel.dispatchEvent(new Event('change')); // upcoming line back to move-1 terms (startPath '')
   await sleep(50);
-  A.userJump(''); // native Play Again
+  endBtn.click(); // native Play Again button (interceptor advances directly)
   await sleep(200);
   ok(window.__LTrainer.getSession().currentIndex === 1, 'Play Again advanced to next line');
   ok(A.path === '', 'positioned at root for Initial Position line');
@@ -273,6 +363,7 @@ async function main() {
   await sleep(150);
   ok(window.__LTrainer.getSession().items.length === 1 && window.__LTrainer.getSession().items[0].path === curItem.path, 'review row click starts single-line retrain session');
   ok(endBtn.textContent.trim() === 'Play again' && endBtn.dataset.icon === '\ue078', 'native label and reload icon restored outside line-end state');
+  ok(document.querySelector('.gamebook .feedback.end button.next').style.display === '', 'native Next chapter button restored outside line-end state');
   // Replay line: unscored practice; Next resumes scored play of the same line.
   const rItem = window.__LTrainer.getSession().items[0];
   const replayBtn = hostEl.shadowRoot.querySelector('#btnReplay');
@@ -289,10 +380,103 @@ async function main() {
   await sleep(500);
   ok(Object.keys(rItem.results).length >= 1, 'scoring resumes on the scored pass after replay');
   // Tree change to the current line mid-session: session must end safely.
-  nodeAtPath(rItem.path).children.push({ id: 'e2', san: 'e4', uci: 'e3e4', ply: 99, fen: 'x fen', gamebook: {} });
+  const mutNode = nodeAtPath(rItem.path);
+  const mutChild = { id: 'e2', san: 'e4', uci: 'e3e4', ply: 99, fen: 'x fen', gamebook: {} };
+  mutNode.children.push(mutChild);
   await sleep(1100);
   ok(window.__LTrainer.getSession().status === 'ended', 'tree change to current line ends session safely');
   ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('Chapter changed'), 'panel explains tree-change end');
+  mutNode.children = mutNode.children.filter(c => c !== mutChild); // restore tree for later scenarios
+  // Whole-study session across both mock chapters + cross-chapter row jump.
+  const scopeSel = hostEl.shadowRoot.querySelector('#scopeSel');
+  scopeSel.value = 'study';
+  scopeSel.dispatchEvent(new Event('change'));
+  const tStart = Date.now();
+  await window.__LTrainer.startNewSession();
+  const collectMs = Date.now() - tStart;
+  const wst = window.__LTrainer.getSession();
+  ok(wst && wst.scope === 'study' && wst.items.some(i => i.chapterId === 'CHAP2'), 'whole-study session includes second chapter lines (owner gamebook chapter forced into play mode)');
+  ok(wst.items.some(i => i.chapterId === 'CHAP'), 'whole-study session includes first chapter lines');
+  ok(!wst.items.some(i => i.chapterId === 'CHAP3'), 'non-lesson chapter contributes no lines and does not hang collection');
+  ok(collectMs < 3000, 'PGN collection finishes without visiting chapters (took ' + collectMs + 'ms)');
+  const curIt = wst.items[wst.currentIndex];
+  const liveNode = A.tree.nodeAtPath(curIt.path);
+  ok(liveNode && liveNode.san === curIt.sans[curIt.sans.length - 1] && curIt.path.length === curIt.sans.length * 2,
+    'first line remapped from synthetic PGN paths onto live tree');
+  await sleep(300);
+  const otherIdx = wst.items.findIndex(i => i.chapterId !== wst.items[wst.currentIndex].chapterId);
+  ok(otherIdx >= 0, 'current line has a counterpart in the other chapter');
+  hostEl.shadowRoot.querySelector(`#list li[data-idx="${otherIdx}"]`).click();
+  await sleep(900);
+  ok(window.__LTrainer.getSession().currentIndex === otherIdx && A.study.currentChapter().id === wst.items[otherIdx].chapterId, 'cross-chapter row jump switches chapter and lands on that line');
+  ok(A.gamebookPlay().state && A.gamebookPlay().state.feedback === 'play', 'board playable after chapter switch');
+  // A line whose SAN no longer exists in its chapter is dropped on visit
+  // and training advances to another line instead of breaking.
+  const sessNow = window.__LTrainer.getSession();
+  const badIdx = sessNow.items.findIndex((it, ix) => ix !== sessNow.currentIndex && !it.done);
+  const badItem = sessNow.items[badIdx];
+  badItem.sans = ['bogus'];
+  const nBefore = sessNow.items.length;
+  hostEl.shadowRoot.querySelector(`#list li[data-idx="${badIdx}"]`).click();
+  await sleep(900);
+  ok(!window.__LTrainer.getSession().items.includes(badItem) &&
+     window.__LTrainer.getSession().items.length === nBefore - 1,
+    'unresolvable line dropped on visit');
+  ok(sessNow.items[sessNow.currentIndex] && sessNow.items[sessNow.currentIndex].done === false,
+    'training advanced to a live line after drop');
+  // Last-line semantics. Chapter-scope: completing the final line finishes
+  // the session immediately and restores Lichess's native end-of-chapter
+  // buttons — "Next chapter" visible, native "Play again" (no "Next line").
+  async function playToEnd(it) {
+    let guard = 0;
+    while (guard++ < 40 && window.__LTrainer.getSession().status === 'active') {
+      const g = A.gamebookPlay();
+      if (g && g.state && g.state.feedback === 'play') A.userJump(A.path + segAt(it.path, A.path.length / 2));
+      await sleep(420);
+    }
+  }
+  await window.__LTrainer.startNewSession([{ chapterId: 'CHAP', path: VAR_PATH }]);
+  await sleep(400);
+  const cs = window.__LTrainer.getSession();
+  ok(cs && cs.scope === 'chapter' && cs.items.length === 1, 'single-line chapter session created');
+  await playToEnd(cs.items[0]);
+  ok(cs.status === 'finished', 'chapter-scope session finishes immediately on last line');
+  ok(endBtn.textContent.trim() === 'Play again' && endBtn.dataset.icon === '\ue078', 'native Play again (not Next line) at chapter-session end');
+  ok(document.querySelector('.gamebook .feedback.end button.next').style.display === '', 'Next chapter visible at chapter-session end');
+  // Whole-study scope: same immediate finish, but "Next chapter" never appears.
+  await window.__LTrainer.startNewSession();
+  await sleep(500);
+  const ss2 = window.__LTrainer.getSession();
+  ok(ss2 && ss2.scope === 'study', 'whole-study session created for last-line check');
+  ss2.items.forEach((it, i) => { if (i !== 1) { it.done = true; it.pct = 100; } });
+  hostEl.shadowRoot.querySelector('#list li[data-idx="1"]').click();
+  await sleep(600);
+  await playToEnd(ss2.items[1]);
+  ok(ss2.status === 'finished', 'whole-study session finishes on last line');
+  ok(document.querySelector('.gamebook .feedback.end button.next').style.display === 'none', 'Next chapter stays hidden at whole-study session end');
+  ok(endBtn.textContent.trim() === 'Play again', 'native Play again restored at whole-study end');
+  // Native "Next line" click advances directly: exactly one board jump
+  // (to the destination), no intermediate jump to the root position.
+  await window.__LTrainer.startNewSession([{ chapterId: 'CHAP', path: VAR_PATH }, { chapterId: 'CHAP', path: MAIN_PATH }]);
+  await sleep(400);
+  const fs = window.__LTrainer.getSession();
+  ok(fs && fs.scope === 'chapter' && fs.items.length === 2, 'two-line chapter session for native-click check');
+  const fItem = fs.items[fs.currentIndex];
+  let guard4 = 0;
+  while (guard4++ < 40 && !fItem.done) {
+    const g = A.gamebookPlay();
+    if (g && g.state && g.state.feedback === 'play') A.userJump(A.path + segAt(fItem.path, A.path.length / 2));
+    await sleep(420);
+  }
+  ok(fItem.done && fs.status === 'active', 'first of two lines done, session awaiting advance');
+  const origJump = A.userJump;
+  const jumps = [];
+  A.userJump = function (p) { jumps.push(p); return origJump.call(A, p); };
+  endBtn.click();
+  await sleep(200);
+  A.userJump = origJump;
+  ok(jumps.length === 1, 'native Next line click jumps exactly once, no root reset (got ' + JSON.stringify(jumps) + ')');
+  ok(fs.items[fs.currentIndex] !== fItem && !fs.items[fs.currentIndex].done, 'advanced to the other line');
   out.push('RESULT item sans=' + item.sans.join(' ') + ' pct=' + item.pct);
   document.getElementById('result').textContent = out.join('\n');
 }

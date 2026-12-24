@@ -53,6 +53,13 @@ on Firefox restart).
 - **Export / Import:** the settings page can download all training data
   (catalog, statistics, saved sessions) as JSON and merge it into another
   browser/device (per-line, most-progress wins; safe to re-import).
+- **Whole-study sessions:** the panel scope selector can train every
+  chapter of a study in one shuffled session (switching chapters
+  automatically), which suits FEN/puzzle chapters — one chapter per
+  position — as well as ordinary studies. Lines are gathered from
+  Lichess's whole-study PGN export in a single request; chapters are
+  visited only when one of their lines comes up (non-lesson chapters
+  are skipped).
 
 ### Settings
 
@@ -65,7 +72,6 @@ on Firefox restart).
 
 ### Notes / limitations (v0.1)
 
-- One chapter per session.
 - Works on gamebook (interactive lesson) chapters. “Practice” (puzzle)
   chapters use a different Lichess mode and are not supported yet.
 - Lines are the leaf paths of the chapter tree (permanent, non-computer
