@@ -191,6 +191,7 @@
   /* ---------------- session state ---------------- */
   let session = null;      // core session object (plain JSON)
   let currentItem = null;
+  let liveTreeSig = null;  // fingerprint of the chapter tree when the session went live
   let loadedForChapter = null; // "studyId/chapterId" session was loaded for
   let saveTimer = null;
   function saveSession() {
@@ -344,6 +345,7 @@
     if (state.feedback === 'end' && onTarget && a.path === currentItem.path && !positioning && replaying) {
       // Unscored practice pass finished: keep the recorded score untouched.
       awaitingAdvance = true;
+      relabelPlayAgain();
       setStatus('Replay finished (unscored) — Next line when ready.');
       refreshPanelStats();
     } else if (state.feedback === 'end' && onTarget && a.path === currentItem.path && !currentItem.done && !positioning) {
@@ -364,6 +366,7 @@
         }
       }).catch(e => console.warn('[LTrainer] scheduleLine failed', e));
       awaitingAdvance = true;
+      relabelPlayAgain();
       saveSession();
       refreshPanelStats();
       renderList();
@@ -425,6 +428,86 @@
     return C.enumerateLeafLines(analysis.tree.root, analysis);
   }
 
+  // Lines for fingerprinting/change-detection only: exclude computer lines,
+  // whose visibility in Lichess depends on the current node and would make
+  // the signature churn as you move.
+  function liveLines() {
+    return collectLines().filter(l => !l.nodes.some(n => n.comp));
+  }
+
+  function treeSignature(lines) {
+    let h = 0, s = '';
+    for (const l of lines) s += l.path + '|' + l.nodes.map(n => n.san).join(' ') + '\n';
+    for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0;
+    return s.length + ':' + h;
+  }
+
+  function refreshLiveTreeSig() {
+    try { liveTreeSig = treeSignature(liveLines()); } catch (e) { /* keep old sig */ }
+  }
+
+  /**
+   * The chapter tree changed while a session is live (e.g. the author edited
+   * lines mid-session). Lines are matched by SAN sequence (stable) rather
+   * than path IDs (which drift): unaffected lines are remapped in place,
+   * changed/deleted upcoming lines are dropped, and if the CURRENT line
+   * changed the session ends safely instead of scoring against a line that
+   * no longer exists.
+   */
+  function handleTreeChange(sig, lines) {
+    if (!session || session.status !== 'active') return;
+    const bySans = new Map(lines.map(l => [l.nodes.map(n => n.san).join(' '), l]));
+    const byPath = new Map(lines.map(l => [l.path, l]));
+    const byPrefix = new Map();
+    for (const l of lines) {
+      const k = `${l.path.length}|${l.path.slice(0, -4)}`;
+      byPrefix.set(k, byPrefix.has(k) ? null : l);
+    }
+    const findLine = it => byPath.get(it.path) ||
+      bySans.get((it.sans || []).join(' ')) ||
+      byPrefix.get(`${it.path.length}|${it.path.slice(0, -4)}`) || null;
+
+    if (currentItem) {
+      const curLine = findLine(currentItem);
+      const sansNow = curLine ? curLine.nodes.map(n => n.san).join(' ') : null;
+      if (!curLine || sansNow !== (currentItem.sans || []).join(' ')) {
+        finishSession('ended');
+        setStatus('Chapter changed during this session — session ended to avoid scoring the wrong lines. Start a new session to train the updated chapter.');
+        showReport();
+        return;
+      }
+      // Same line, possibly drifted IDs: refresh identity for on-target checks.
+      currentItem.path = curLine.path;
+      currentItem.label = C.labelFor(curLine, session.mode, session.orientation, analysis.tree.root.ply);
+    }
+
+    let dropped = 0;
+    const kept = [];
+    for (const it of session.items) {
+      if (it === currentItem) { kept.push(it); continue; }
+      const line = findLine(it);
+      if (!line) { dropped++; continue; }
+      if (!it.done) {
+        it.path = line.path;
+        it.startPath = C.startPathFor(line, session.mode);
+        it.userPositions = C.userMovePositions(line, session.mode, session.orientation, analysis.tree.root.ply);
+        it.totalUserMoves = it.userPositions.length;
+        if (it.totalUserMoves === 0) { dropped++; continue; }
+      }
+      it.label = C.labelFor(line, session.mode, session.orientation, analysis.tree.root.ply);
+      kept.push(it);
+    }
+    session.items = kept;
+    const ci = kept.indexOf(currentItem);
+    session.currentIndex = ci >= 0 ? ci : 0;
+    session.order = kept.map(i => i.path);
+    liveTreeSig = sig;
+    saveSession();
+    renderList();
+    refreshPanelStats();
+    if (dropped) setStatus(`Chapter updated — ${dropped} changed line${dropped === 1 ? '' : 's'} removed from this session.`);
+  }
+
   function startLine(index, opts) {
     const item = session.items[index];
     if (!item) return;
@@ -442,6 +525,11 @@
     // positioning flag suppresses scoring/finalization for this recompute.
     ourMakeState();
     if (gp && typeof gp.redraw === 'function') gp.redraw();
+    // Re-sync the chessground config with the recomputed state: a same-path
+    // jump to the root runs showGround with the pre-advance (locked) state,
+    // and redraw alone doesn't necessarily re-apply movable settings.
+    try { if (analysis.showGround) analysis.showGround(); } catch (e) { /* older Lichess builds */ }
+    relabelPlayAgain(); // restore native wording once a line is underway again
     setTimeout(() => { positioning = false; }, 60);
     saveSession();
     renderList();
@@ -478,6 +566,7 @@
       // that line (and re-syncs the board to its start).
       if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first.'); return; }
       session.status = 'active';
+      refreshLiveTreeSig();
       if (it.done) {
         startLine(idx, { replay: true });
         setStatus(`Replaying line ${idx + 1} (unscored) — Next line when done.`);
@@ -525,6 +614,7 @@
       if (g) { if (g.makeState) g.makeState(); if (g.redraw) g.redraw(); }
     } catch (e) { /* native state refresh is best-effort */ }
     currentItem = null;
+    relabelPlayAgain(); // restore Lichess's wording now that no session is live
     renderControls();
     renderList();
     refreshPanelStats();
@@ -541,15 +631,15 @@
       lines, onlyPaths,
     });
     loadedForChapter = `${session.studyId}/${session.chapterId}`;
+    remappedKey = loadedForChapter;
     if (!session.items.length) { setStatus('No lines with moves for your side (' + info.orientation + ') in this chapter.'); session = null; return; }
     saveSession();
+    refreshLiveTreeSig();
     startLine(0);
     setStatus(`Session started: ${session.items.length} lines, shuffled.`);
     renderControls();
   }
 
-  /** Sessions saved before labels existed have no per-item label; recompute
-   *  them from the live chapter tree (matched by line path). */
   /**
    * Remap a saved session's items onto today's tree. Lichess node IDs can
    * drift between page loads (final segment(s) differ), which would leave
@@ -562,6 +652,9 @@
     if (!sess || !analysis || !analysis.tree || !Array.isArray(sess.items)) return;
     let lines;
     try { lines = collectLines(); } catch (e) { return; }
+    // Empty enumeration = chapter tree not loaded yet (first poll can race
+    // Lichess's data load). Never treat that as "all lines deleted".
+    if (!lines.length) return;
     const rootPly = analysis.tree.root.ply;
     const byPath = new Map(lines.map(l => [l.path, l]));
     const bySans = new Map(lines.map(l => [l.nodes.map(n => n.san).join(' '), l]));
@@ -571,21 +664,29 @@
       byPrefix.set(k, byPrefix.has(k) ? null : l);
     }
     let changed = false;
+    const kept = [];
     for (const it of sess.items) {
       const sk = (it.sans || []).join(' ');
       let line = byPath.get(it.path) || (sk ? bySans.get(sk) : null) ||
         byPrefix.get(`${it.path.length}|${it.path.slice(0, -4)}`) || null;
-      if (!line) continue;
+      if (!line) { changed = true; continue; } // line changed/deleted since save: drop it
       const newStart = C.startPathFor(line, sess.mode);
       const newLabel = C.labelFor(line, sess.mode, sess.orientation, rootPly);
       if (it.path !== line.path || it.startPath !== newStart || it.label !== newLabel) changed = true;
       it.path = line.path;
       it.startPath = newStart;
-      it.userPositions = C.userMovePositions(line, sess.mode, sess.orientation, rootPly);
-      it.totalUserMoves = it.userPositions.length;
       it.lastDivergenceDepth = line.lastDivergenceDepth || 0;
       it.label = newLabel;
+      if (!it.done) {
+        // Preserve historical denominators for completed lines.
+        it.userPositions = C.userMovePositions(line, sess.mode, sess.orientation, rootPly);
+        it.totalUserMoves = it.userPositions.length;
+      }
+      kept.push(it);
     }
+    sess.items = kept;
+    sess.currentIndex = Math.min(sess.currentIndex || 0, Math.max(0, kept.length - 1));
+    sess.order = kept.map(i => i.path);
     if (changed) saveSession();
   }
 
@@ -603,10 +704,17 @@
         backfillLabels(session);
       }
     } catch (e) { /* fresh start */ }
+    // An empty saved session carries no progress (e.g. wiped by an older
+    // bug): discard it and its storage key rather than showing a phantom
+    // "press Resume" state with no Resume button.
+    if (session && Array.isArray(session.items) && !session.items.length) {
+      storage('remove', sessionKey(info.studyId, info.chapterId)).catch(() => {});
+      session = null;
+    }
     renderControls();
     renderList();
     refreshPanelStats();
-    if (session && session.status === 'active') {
+    if (session && session.items.length && session.status === 'active') {
       setStatus('Saved session found — press Resume saved to continue it, or start a new one.');
     }
   }
@@ -618,6 +726,7 @@
     let idx = session.items.findIndex((it, i) => i >= (session.currentIndex || 0) && !it.done);
     if (idx === -1) idx = session.items.findIndex(it => !it.done);
     if (idx === -1) { showReport(); return; }
+    refreshLiveTreeSig();
     startLine(idx);
     setStatus('Session resumed at line ' + (idx + 1) + ' of ' + session.items.length + '.');
     renderControls();
@@ -638,6 +747,7 @@
     // cleared, so every line counts as not-yet-started), then reshuffle.
     currentItem = null;
     applyModeToUpcomingItems(settings.mode);
+    refreshLiveTreeSig();
     session.items = C.fisherYates(session.items, Math.random);
     session.order = session.items.map(i => i.path);
     session.currentIndex = 0;
@@ -846,6 +956,39 @@
     panelEl.style.maxHeight = 'min(600px, 78vh)';
   }
   window.addEventListener('resize', positionPanel);
+
+  // Lichess's native end-of-line "Play again" button actually advances to
+  // our next line (awaitingAdvance flow), so relabel it while a session is
+  // at a line end; restore Lichess's wording when no session is live.
+  let origPlayAgainText = null;
+  let origBtnIcon = null;
+  const ICON_PLAY_TRIANGLE = '\ue025'; // Lichess licon.PlayTriangle (right-pointing)
+  function relabelPlayAgain() {
+    const btn = document.querySelector('.gamebook .feedback.end button.retry');
+    if (!btn) return;
+    const target = btn.querySelector('span') || btn;
+    if (!target) return;
+    if (sessionActive() && awaitingAdvance) {
+      if (origPlayAgainText === null) origPlayAgainText = target.textContent.trim();
+      if (target.textContent.trim() !== 'Next line') target.textContent = 'Next line';
+      // Swap Lichess's Reload glyph (data-icon on the button) for a
+      // right-pointing triangle so it doesn't read as "replay".
+      if (origBtnIcon === null) origBtnIcon = btn.dataset.icon || null;
+      if (btn.dataset.icon !== ICON_PLAY_TRIANGLE) btn.dataset.icon = ICON_PLAY_TRIANGLE;
+    } else {
+      if (origPlayAgainText !== null && target.textContent.trim() === 'Next line') {
+        target.textContent = origPlayAgainText;
+      }
+      if (origBtnIcon !== null && btn.dataset.icon !== origBtnIcon) btn.dataset.icon = origBtnIcon;
+    }
+  }
+  let relabelQueued = false;
+  const octoObserver = new MutationObserver(() => {
+    if (relabelQueued) return;
+    relabelQueued = true;
+    setTimeout(() => { relabelQueued = false; relabelPlayAgain(); }, 50);
+  });
+  if (document.body) octoObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
   function esc(s) {
     return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
@@ -1020,6 +1163,7 @@
 
   /* ---------------- boot / polling ---------------- */
   let lastChapterKey = null;
+  let remappedKey = null; // chapter key whose saved session has been remapped onto today's tree
   async function poll() {
     const a = getAnalysis();
     if (!a || !a.study) return;
@@ -1031,10 +1175,27 @@
       unpatchGp();
       session = null;
       currentItem = null;
+      relabelPlayAgain();
+      remappedKey = null;
       await loadSessionForChapter(info);
+    }
+    // Remap the saved session once the tree has actually loaded (the first
+    // poll can race Lichess's chapter-data load with an empty tree).
+    if (session && loadedForChapter === key && remappedKey !== key) {
+      try {
+        if (collectLines().length) { backfillLabels(session); remappedKey = key; }
+      } catch (e) { /* transient states during load */ }
     }
     if (session && session.status === 'active' && currentItem) patchGp();
     else if (session) { /* keep panel state; do not patch */ }
+    // Live tree-change detection (chapter edited mid-session).
+    if (session && session.status === 'active' && currentItem) {
+      try {
+        const linesNow = liveLines();
+        const sigNow = treeSignature(linesNow);
+        if (liveTreeSig && sigNow !== liveTreeSig) handleTreeChange(sigNow, linesNow);
+      } catch (e) { console.warn('[LTrainer] tree-change check failed', e); }
+    }
     // Idle (saved session not resumed, or none): ensure Lichess's own
     // gamebook state is initialized for the current path so the board is
     // playable in native lesson mode. A same-path jump to the root never
@@ -1064,5 +1225,6 @@
     getAnalysis: () => analysis,
     startNewSession, resumeSession, showReport,
     getCatalog: () => catalog, duePathsForChapter, getStats: () => lineStats,
+    getLiveTreeSig: () => liveTreeSig, treeSignatureNow: () => { try { return treeSignature(liveLines()); } catch (e) { return 'ERR ' + e; } },
   };
 })();

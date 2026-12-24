@@ -50,6 +50,9 @@ on Firefox restart).
   accumulates lifetime accuracy, misses, perfects, and lapses. The settings
   page summarizes these per chapter and ranks weakest / strongest /
   most-missed lines across all your studies.
+- **Export / Import:** the settings page can download all training data
+  (catalog, statistics, saved sessions) as JSON and merge it into another
+  browser/device (per-line, most-progress wins; safe to re-import).
 
 ### Settings
 

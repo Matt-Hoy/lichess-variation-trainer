@@ -166,6 +166,36 @@ const before = C.newCard(t0);
 C.scheduleReview(before, 100, t0);
 assert.strictEqual(before.reps, 0);
 
+/* ---- export/import merging ---- */
+const catA = {
+  'S/C/p1': { studyId: 'S', chapterId: 'C', path: 'p1', label: '4...Bc5', sans: ['e4', 'Bc5'], sansKey: 'e4 Bc5', reviews: 2, dueAt: 100 },
+  'S/C/p2': { studyId: 'S', chapterId: 'C', path: 'p2', label: '3...d5', reviews: 1, dueAt: 50 },
+};
+const catB = {
+  // same line as p1 but drifted key/path; sansKey matches -> must merge, not duplicate
+  'S/C/p1drift': { studyId: 'S', chapterId: 'C', path: 'p1drift', label: '4...Bc5', sans: ['e4', 'Bc5'], sansKey: 'e4 Bc5', reviews: 5, dueAt: 999 },
+  'S/C/p2': { studyId: 'S', chapterId: 'C', path: 'p2', label: '3...d5', reviews: 1, dueAt: 50 },
+  'S/C/p3': { studyId: 'S', chapterId: 'C', path: 'p3', label: '5...Qf6', reviews: 1, dueAt: 10 },
+};
+const mergedCat = C.mergeCatalogs(catA, catB);
+assert.strictEqual(Object.keys(mergedCat).length, 3, 'drifted duplicate merged, not duplicated');
+assert.strictEqual(mergedCat['S/C/p1'].reviews, 5, 'higher-reviews entry wins');
+assert.strictEqual(mergedCat['S/C/p2'].reviews, 1);
+assert.ok(mergedCat['S/C/p3'], 'new imported entry added');
+const mergedCat2 = C.mergeCatalogs(mergedCat, catB); // idempotent re-import
+assert.strictEqual(mergedCat2['S/C/p1'].reviews, 5);
+
+const stA = { 'S/C/p1': { studyId: 'S', chapterId: 'C', path: 'p1', sansKey: 'e4 Bc5', completions: 2, correctMoves: 9, totalMoves: 12, lastPct: 75, lastAt: 5 } };
+const stB = { 'S/C/p1x': { studyId: 'S', chapterId: 'C', path: 'p1x', sansKey: 'e4 Bc5', completions: 4, correctMoves: 23, totalMoves: 24, lastPct: 100, lastAt: 9 } };
+const mergedSt = C.mergeStats(stA, stB);
+assert.strictEqual(Object.keys(mergedSt).length, 1, 'stats drifted entry merged by sans');
+assert.strictEqual(mergedSt['S/C/p1'].completions, 4);
+
+const sessA = { 'ltrainer.session.S/C1': { startedAt: 10, items: [{ done: true }, { done: false }] } };
+const sessB = { 'ltrainer.session.S/C1': { startedAt: 5, items: [{ done: true }, { done: true }, { done: false }] } };
+const mergedSess = C.mergeSessions(sessA, sessB);
+assert.strictEqual(mergedSess['ltrainer.session.S/C1'].items.filter(i => i.done).length, 2, 'session with more completed lines wins');
+
 console.log('core.test.js: all assertions passed');
 console.log('--- sample report ---');
 console.log(report);

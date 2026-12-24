@@ -62,7 +62,7 @@
         walk(
           child,
           path + child.id,
-          nodes.concat([{ id: child.id, san: child.san || child.id, uci: child.uci || child.id, ply: child.ply }]),
+          nodes.concat([{ id: child.id, san: child.san || child.id, uci: child.uci || child.id, ply: child.ply, comp: !!child.comp }]),
           isMain ? mainlineDepth + 1 : mainlineDepth,
           isMain,
           childLastDev,
@@ -409,6 +409,64 @@
     return lines.join('\n');
   }
 
+  /* -------- export/import merging -------- */
+  function entrySansKey(e) {
+    if (!e) return null;
+    return e.sansKey || (e.sans ? e.sans.join(' ') : null);
+  }
+
+  function entriesMatch(a, b) {
+    if (!a || !b || a.studyId !== b.studyId || a.chapterId !== b.chapterId) return false;
+    const ka = entrySansKey(a), kb = entrySansKey(b);
+    if (ka && kb) return ka === kb;
+    if (a.path && b.path && a.path === b.path) return true;
+    return !!(a.label && a.label === b.label && a.path && b.path &&
+      a.path.length === b.path.length && a.path.slice(0, -4) === b.path.slice(0, -4));
+  }
+
+  function mergeEntryMaps(existing, imported, winner) {
+    const out = { ...(existing || {}) };
+    for (const [k, e] of Object.entries(imported || {})) {
+      if (!e || typeof e !== 'object') continue;
+      let targetKey = out[k] ? k : null;
+      if (!targetKey) {
+        const found = Object.keys(out).find(ok => entriesMatch(out[ok], e));
+        if (found) targetKey = found;
+      }
+      out[targetKey || k] = targetKey ? winner(out[targetKey], e) : e;
+    }
+    return out;
+  }
+
+  function mergeCatalogs(existing, imported) {
+    return mergeEntryMaps(existing, imported, (x, y) => {
+      const rx = x.reviews || 0, ry = y.reviews || 0;
+      if (ry !== rx) return ry > rx ? y : x;
+      return (y.dueAt || 0) > (x.dueAt || 0) ? y : x;
+    });
+  }
+
+  function mergeStats(existing, imported) {
+    return mergeEntryMaps(existing, imported, (x, y) => {
+      const cx = x.completions || 0, cy = y.completions || 0;
+      if (cy !== cx) return cy > cx ? y : x;
+      return (y.lastAt || 0) > (x.lastAt || 0) ? y : x;
+    });
+  }
+
+  function mergeSessions(existing, imported) {
+    const out = { ...(existing || {}) };
+    const doneCount = s => (s && Array.isArray(s.items) ? s.items.filter(i => i.done).length : 0);
+    for (const [k, s] of Object.entries(imported || {})) {
+      if (!s || typeof s !== 'object') continue;
+      const ex = out[k];
+      if (!ex) { out[k] = s; continue; }
+      const dIn = doneCount(s), dEx = doneCount(ex);
+      if (dIn > dEx || (dIn === dEx && (s.startedAt || 0) > (ex.startedAt || 0))) out[k] = s;
+    }
+    return out;
+  }
+
   const api = {
     isPermanent, visibleChildrenOf, plyColor, moverColor,
     enumerateLeafLines, startPathFor, userMovePositions,
@@ -416,6 +474,7 @@
     itemCorrect, itemAttempted, itemPct, itemAttemptedPct, finishItem,
     DAY_MS, gradeForPct, newCard, scheduleReview, isDue, scheduleDecision,
     newLineStats, recordLineStats, accuracyOf,
+    entrySansKey, entriesMatch, mergeCatalogs, mergeStats, mergeSessions,
     overallStats, lineLabel, formatReport,
   };
 

@@ -19,6 +19,13 @@
   button { background: #8c3b34; color: #fff; border: 0; border-radius: 6px;
     padding: 6px 12px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
   button:hover { background: #a34a41; }
+  button.secondary { background: #4d4a47; }
+  button.secondary:hover { background: #5b5753; }
+  .del-chapter { margin-left: 10px; padding: 3px 8px; font-size: 12px; vertical-align: middle; }
+  details { margin: 14px 0; }
+  summary { cursor: pointer; font-weight: 700; font-size: 1.17em; color: #ededed; padding: 4px 0; }
+  summary:hover { color: #a8e6b0; }
+  details[open] summary { margin-bottom: 6px; }
   li { margin: 3px 0; }
   .saved { color: #a8e6b0; min-height: 1.2em; }
 </style></head>
@@ -38,6 +45,16 @@
   <p class="saved" id="saved"></p>
   <p>Scoring: only your first attempt at each move counts. “View the solution” and
      wrong moves count as a miss for that move; the line then continues.</p>
+  <h2>Export / Import</h2>
+  <p>Download all training data (review catalog, lifetime statistics, and saved
+     sessions) as a JSON file, and merge it back on another device/browser.
+     Importing merges per line — the entry with more progress wins — and is
+     safe to repeat with the same file.</p>
+  <p>
+    <button id="exportBtn" class="secondary">Export JSON</button>
+    <button id="importBtn" class="secondary">Import JSON…</button>
+    <input type="file" id="importFile" accept="application/json,.json" hidden>
+  </p>
   <h2>Spaced repetition catalog</h2>
   <p>Lines you don't complete perfectly are scheduled for review based on their
      score (perfect lines aren't scheduled by default — see the setting above).
@@ -46,17 +63,15 @@
      and a line that later scores 100% graduates out of this catalog — its lifetime
      record stays in the Statistics section below.</p>
   <div id="catalogList">Loading…</div>
-  <p><button id="clearCatalog">Delete entire catalog</button></p>
+  <p><button id="clearCatalog">Delete all training data</button></p>
   <h2>Variation statistics</h2>
   <p>Lifetime record across all sessions (every completed line counts, including
      perfect ones that aren't scheduled for review).</p>
   <div id="statsSummary"></div>
-  <h3>Weakest lines</h3>
-  <ol id="weakList"></ol>
-  <h3>Strongest lines</h3>
-  <ol id="strongList"></ol>
-  <h3>Most missed moves</h3>
-  <ol id="missedList"></ol>
+  <details id="statsWeak"><summary>Weakest lines</summary><ol id="weakList"></ol></details>
+  <details id="statsStrong"><summary>Strongest lines</summary><ol id="strongList"></ol></details>
+  <details id="statsMissed"><summary>Most missed moves</summary><ol id="missedList"></ol></details>
+  <script src="core.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

@@ -1,10 +1,12 @@
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>mock lichess</title></head>
 <body><pre id="result">RUNNING</pre>
+<div class="gamebook"><div class="feedback end"><button class="retry" type="button"><span>Play again</span></button></div></div>
 <script>
 /* ---- storage bridge mock (stands in for content.js) ---- */
 const store = {};
 window.confirm = () => true; // auto-accept extension confirm dialogs in test
+document.querySelector('.gamebook .feedback.end button.retry').dataset.icon = '\ue078'; // Lichess Reload glyph
 window.addEventListener('message', ev => {
   const d = ev.data;
   if (!d || d.ns !== 'lichess-variation-trainer' || d.kind !== 'storage') return;
@@ -60,8 +62,9 @@ const A = {
   visibleChildren: node => (node.children || []).filter(k => !k.comp),
   chessground: { shapes: null, setShapes(s) { this.shapes = s; } },
   gamebookPlay: () => gp,
-  // Mimic Lichess: onJump/makeState only fires when the path changed.
-  userJump(p) { const changed = p !== this.path; this.path = p; this.node = nodeAtPath(p); if (changed) gp.makeState(); },
+  // Mimic Lichess: onJump/makeState only when path changed; showGround (chessground config) always runs at jump end.
+  userJump(p) { const changed = p !== this.path; this.path = p; this.node = nodeAtPath(p); if (changed) gp.makeState(); this.showGround(); },
+  showGround() { this._movable = gp.state && gp.state.feedback; },
 };
 window.site = { analysis: A };
 
@@ -188,6 +191,8 @@ async function main() {
   const stEntry = Object.values(window.__LTrainer.getStats()).find(e => e.path === item.path);
   ok(stEntry && stEntry.completions === 1 && stEntry.correctMoves === 4 && stEntry.misses === 2, 'lifetime stats recorded (4/6 correct, 2 misses)');
   ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('scheduled for review'), 'completion status confirms verified scheduling');
+  const endBtn = document.querySelector('.gamebook .feedback.end button.retry');
+  ok(endBtn.textContent.trim() === 'Next line' && endBtn.dataset.icon === '\ue025', 'native button relabeled Next line with play-triangle icon');
   // Review screen: opens in-panel listing the imperfect line; Back returns.
   window.__LTrainer.showReport();
   await sleep(60);
@@ -212,6 +217,7 @@ async function main() {
   ok(window.__LTrainer.getSession().currentIndex === 1, 'Play Again advanced to next line');
   ok(A.path === '', 'positioned at root for Initial Position line');
   ok(gp.state && gp.state.feedback === 'play', 'board unlocked at initial position (feedback=' + (gp.state && gp.state.feedback) + ')');
+  ok(A._movable === 'play', 'chessground movable synced after same-path advance (movable=' + A._movable + ')');
 
   // Go back to the previous (completed) line by clicking its row: unscored
   // replay with the recorded score preserved, then Next returns to this line.
@@ -266,6 +272,7 @@ async function main() {
   revRow.click();
   await sleep(150);
   ok(window.__LTrainer.getSession().items.length === 1 && window.__LTrainer.getSession().items[0].path === curItem.path, 'review row click starts single-line retrain session');
+  ok(endBtn.textContent.trim() === 'Play again' && endBtn.dataset.icon === '\ue078', 'native label and reload icon restored outside line-end state');
   // Replay line: unscored practice; Next resumes scored play of the same line.
   const rItem = window.__LTrainer.getSession().items[0];
   const replayBtn = hostEl.shadowRoot.querySelector('#btnReplay');
@@ -281,6 +288,11 @@ async function main() {
   A.userJump(A.path + segAt(rItem.path, A.path.length / 2)); // correct move, scored pass
   await sleep(500);
   ok(Object.keys(rItem.results).length >= 1, 'scoring resumes on the scored pass after replay');
+  // Tree change to the current line mid-session: session must end safely.
+  nodeAtPath(rItem.path).children.push({ id: 'e2', san: 'e4', uci: 'e3e4', ply: 99, fen: 'x fen', gamebook: {} });
+  await sleep(1100);
+  ok(window.__LTrainer.getSession().status === 'ended', 'tree change to current line ends session safely');
+  ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('Chapter changed'), 'panel explains tree-change end');
   out.push('RESULT item sans=' + item.sans.join(' ') + ' pct=' + item.pct);
   document.getElementById('result').textContent = out.join('\n');
 }
