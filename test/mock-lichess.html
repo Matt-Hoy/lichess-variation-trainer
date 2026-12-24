@@ -4,6 +4,7 @@
 <script>
 /* ---- storage bridge mock (stands in for content.js) ---- */
 const store = {};
+window.confirm = () => true; // auto-accept extension confirm dialogs in test
 window.addEventListener('message', ev => {
   const d = ev.data;
   if (!d || d.ns !== 'lichess-variation-trainer' || d.kind !== 'storage') return;
@@ -59,7 +60,8 @@ const A = {
   visibleChildren: node => (node.children || []).filter(k => !k.comp),
   chessground: { shapes: null, setShapes(s) { this.shapes = s; } },
   gamebookPlay: () => gp,
-  userJump(p) { this.path = p; this.node = nodeAtPath(p); gp.makeState(); },
+  // Mimic Lichess: onJump/makeState only fires when the path changed.
+  userJump(p) { const changed = p !== this.path; this.path = p; this.node = nodeAtPath(p); if (changed) gp.makeState(); },
 };
 window.site = { analysis: A };
 
@@ -78,6 +80,17 @@ function savedItem(path, div) {
 }
 const MAIN_PATH = 'e2e7NgNbd2e5NfNcQdc7Qd';
 const VAR_PATH = 'e2e7NgNbd2d7N4';
+/* Seed one due catalog entry for the variation line, with a DRIFTED path
+ * (last segment differs, as Lichess node IDs can across page loads) to
+ * exercise SAN/prefix-based resolution. */
+const VAR_DRIFT = 'e2e7NgNbd2d7ZZ';
+store['ltrainer.catalog'] = {
+  ['STUDY/CHAP/' + VAR_DRIFT]: {
+    studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game', path: VAR_DRIFT,
+    label: '3...d5', ease: 2.5, intervalDays: 1, reps: 1, lapses: 0,
+    dueAt: Date.now() - 1000, lastPct: 80, bestPct: 80, reviews: 1,
+  },
+};
 store['ltrainer.session.STUDY.CHAP'] = {
   version: 1, studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game',
   mode: 'full', orientation: 'white', startedAt: Date.now(),
@@ -100,22 +113,40 @@ async function main() {
   const ok = (cond, msg) => { out.push((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) throw new Error(msg); };
   await sleep(900); // let poll boot + settings load
   ok(window.__LTrainer, 'LTrainer exposed');
+  ok(gp.state && gp.state.feedback === 'play', 'idle board state initialized playable before Resume (feedback=' + (gp.state && gp.state.feedback) + ')');
   // Stale saved session (status active, no live item): must offer Resume,
   // backfill labels, and only start scoring after Resume is clicked.
   const hostEl = document.getElementById('ltrainer-host');
   const listText = () => hostEl.shadowRoot.querySelector('#list').textContent;
   const resumeBtn = hostEl.shadowRoot.querySelector('#btnResume');
   ok(resumeBtn, 'stale saved session offers Resume button');
+  const reviewBtn = hostEl.shadowRoot.querySelector('#btnReview');
+  ok(reviewBtn && /Review 1 due/.test(reviewBtn.textContent), 'due review button shown for seeded catalog entry');
   ok(listText().includes('Initial Position'), 'backfilled label: Initial Position | list=' + listText().replace(/\s+/g, ' ').slice(0, 90));
   ok(listText().includes('3...d5'), 'backfilled label: 3...d5');
   ok(!listText().includes('After Nxd4'), 'no fallback After-label remains');
-  resumeBtn.click();
-  await sleep(100);
+  // Clicking a row while idle resumes the saved session at that line.
+  const idleRows = hostEl.shadowRoot.querySelectorAll('#list li.clickable');
+  ok(idleRows.length >= 2, 'saved session rows clickable while idle');
+  idleRows[1].click();
+  await sleep(150);
+  ok(window.__LTrainer.getSession().currentIndex === 1 && hostEl.shadowRoot.querySelector('#status').textContent.includes('Resumed at line 2'), 'idle row click resumes session at that line');
+  hostEl.shadowRoot.querySelector('#list li.clickable[data-idx="0"]').click(); // back to first line for the main flow
+  await sleep(120);
   const s = window.__LTrainer.getSession();
   ok(s && s.items.length === 2, 'session has 2 lines (got ' + (s && s.items.length) + ')');
   const item = s.items[s.currentIndex];
   ok(A.path === item.startPath, 'positioned at line start');
   ok(gp.state && gp.state.feedback === 'play', 'feedback play at first user move (got ' + (gp.state && gp.state.feedback) + ')');
+
+  // Mid-session mode switch: upcoming lines recompute, current line untouched.
+  const otherItem = s.items.find(i => i !== item);
+  const modeSel = hostEl.shadowRoot.querySelector('#modeSel');
+  modeSel.value = 'branch';
+  modeSel.dispatchEvent(new Event('change'));
+  await sleep(50);
+  ok(item.startPath === '' && item.totalUserMoves === 6, 'current line keeps move-1 terms after mode switch');
+  ok(otherItem.startPath.length === 10 && otherItem.totalUserMoves === 1, 'upcoming line now starts at branch point (startPath=' + otherItem.startPath + ', moves=' + otherItem.totalUserMoves + ')');
 
   // Move 1 (user): correct
   A.userJump(A.path + segAt(item.path, A.path.length / 2));
@@ -151,6 +182,105 @@ async function main() {
   const expectedCorrect = item.totalUserMoves - 2; // solution-miss + wrong-miss
   const expectedPct = Math.round(expectedCorrect / item.totalUserMoves * 1000) / 10;
   ok(item.pct === expectedPct, `pct ${item.pct} === expected ${expectedPct} (correct ${expectedCorrect}/${item.totalUserMoves})`);
+  const catEntry = Object.values(window.__LTrainer.getCatalog()).find(e => e.path === item.path);
+  ok(catEntry && catEntry.lastPct === expectedPct && catEntry.reps === 1, 'completed line scheduled in catalog (lastPct=' + (catEntry && catEntry.lastPct) + ')');
+  ok(catEntry.intervalDays === 1 && catEntry.dueAt > Date.now(), 'hard grade (66.7%) schedules +1d, ease=' + catEntry.ease);
+  const stEntry = Object.values(window.__LTrainer.getStats()).find(e => e.path === item.path);
+  ok(stEntry && stEntry.completions === 1 && stEntry.correctMoves === 4 && stEntry.misses === 2, 'lifetime stats recorded (4/6 correct, 2 misses)');
+  ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('scheduled for review'), 'completion status confirms verified scheduling');
+  // Review screen: opens in-panel listing the imperfect line; Back returns.
+  window.__LTrainer.showReport();
+  await sleep(60);
+  const panelElMock = hostEl.shadowRoot.querySelector('#panel');
+  ok(panelElMock.classList.contains('reviewing'), 'review screen opens in panel');
+  ok(getComputedStyle(hostEl.shadowRoot.querySelector('#reviewView')).display !== 'none', 'review view actually visible (not just in DOM)');
+  ok(getComputedStyle(hostEl.shadowRoot.querySelector('#mainBody')).display === 'none', 'main body hidden while reviewing');
+  ok(getComputedStyle(hostEl.shadowRoot.querySelector('#revBack')).display !== 'none', 'review Back button visible');
+  ok(hostEl.shadowRoot.querySelector('#revList').textContent.includes('Initial Position'), 'review list shows imperfect line');
+  hostEl.shadowRoot.querySelector('#revBack').click();
+  await sleep(30);
+  ok(!panelElMock.classList.contains('reviewing'), 'Back returns to main panel view');
+
+  // Play Again (native button) -> advance to the root-start Initial Position
+  // line. The jump to '' is a same-path no-op in Lichess, so the driver must
+  // force a state recompute or the board stays locked (feedback undefined).
+  modeSel.value = 'full';
+  modeSel.dispatchEvent(new Event('change')); // upcoming line back to move-1 terms (startPath '')
+  await sleep(50);
+  A.userJump(''); // native Play Again
+  await sleep(200);
+  ok(window.__LTrainer.getSession().currentIndex === 1, 'Play Again advanced to next line');
+  ok(A.path === '', 'positioned at root for Initial Position line');
+  ok(gp.state && gp.state.feedback === 'play', 'board unlocked at initial position (feedback=' + (gp.state && gp.state.feedback) + ')');
+
+  // Go back to the previous (completed) line by clicking its row: unscored
+  // replay with the recorded score preserved, then Next returns to this line.
+  const doneRow = hostEl.shadowRoot.querySelector('#list li.done');
+  ok(doneRow, 'completed row present in list');
+  doneRow.click();
+  await sleep(150);
+  ok(window.__LTrainer.getSession().currentIndex === 0, 'clicking completed row jumps back to previous line');
+  ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('unscored'), 'previous line replay announced unscored');
+  A.userJump(A.path + segAt(item.path, A.path.length / 2)); // correct move during replay
+  await sleep(500);
+  ok(item.pct === 66.7, 'previous line score preserved during replay (pct=' + item.pct + ')');
+  hostEl.shadowRoot.querySelector('#btnNext').click();
+  await sleep(150);
+  ok(window.__LTrainer.getSession().currentIndex === 1, 'Next returns to the line we had advanced to');
+
+  // Restart: clears session progress, reshuffles, catalog kept.
+  const restartBtn = hostEl.shadowRoot.querySelector('#btnRestart');
+  ok(restartBtn, 'restart button present while live');
+  restartBtn.click();
+  await sleep(120);
+  ok(window.__LTrainer.getSession().currentIndex === 0, 'restart returns to first line');
+  ok(window.__LTrainer.getSession().items.every(i => !i.done && Object.keys(i.results).length === 0), 'restart clears all session results');
+  ok(Object.values(window.__LTrainer.getCatalog()).some(e => e.path === item.path), 'catalog entry kept after restart');
+  // Click-to-jump on an unfinished row, then Next Line wraps to the skipped line.
+  const clickables = hostEl.shadowRoot.querySelectorAll('#list li.clickable');
+  ok(clickables.length >= 1, 'unfinished lines are clickable');
+  const targetIdx = +clickables[0].dataset.idx;
+  clickables[0].click();
+  await sleep(120);
+  ok(window.__LTrainer.getSession().currentIndex === targetIdx, 'click jumps to line ' + (targetIdx + 1));
+  hostEl.shadowRoot.querySelector('#btnNext').click();
+  await sleep(120);
+  ok(window.__LTrainer.getSession().currentIndex === 0, 'Next Line wraps around to skipped line');
+  // Complete the current line imperfectly, then retrain it from the review screen.
+  const curItem = window.__LTrainer.getSession().items[0];
+  let wrongFirst = true;
+  let guard3 = 0;
+  while (A.path !== curItem.path && guard3++ < 40) {
+    await sleep(450);
+    if (gp.state && gp.state.feedback === 'play') {
+      if (wrongFirst) { wrongFirst = false; playTemp(); await sleep(1000); continue; }
+      A.userJump(A.path + segAt(curItem.path, A.path.length / 2));
+    }
+  }
+  await sleep(200);
+  ok(curItem.done && curItem.pct < 100, 'line completed imperfectly for review click (pct=' + curItem.pct + ')');
+  window.__LTrainer.showReport();
+  await sleep(60);
+  const revRow = hostEl.shadowRoot.querySelector('#revList li.clickable');
+  ok(revRow, 'review screen lists imperfect line to retrain');
+  revRow.click();
+  await sleep(150);
+  ok(window.__LTrainer.getSession().items.length === 1 && window.__LTrainer.getSession().items[0].path === curItem.path, 'review row click starts single-line retrain session');
+  // Replay line: unscored practice; Next resumes scored play of the same line.
+  const rItem = window.__LTrainer.getSession().items[0];
+  const replayBtn = hostEl.shadowRoot.querySelector('#btnReplay');
+  ok(replayBtn, 'replay button present while live');
+  replayBtn.click();
+  await sleep(120);
+  ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('unscored'), 'replay announced as unscored');
+  A.userJump(A.path + segAt(rItem.path, A.path.length / 2)); // correct move, but in replay
+  await sleep(500); // opponent auto-reply
+  ok(Object.keys(rItem.results).length === 0, 'replay moves do not count toward scoring');
+  hostEl.shadowRoot.querySelector('#btnNext').click(); // only line left -> scored restart
+  await sleep(120);
+  A.userJump(A.path + segAt(rItem.path, A.path.length / 2)); // correct move, scored pass
+  await sleep(500);
+  ok(Object.keys(rItem.results).length >= 1, 'scoring resumes on the scored pass after replay');
   out.push('RESULT item sans=' + item.sans.join(' ') + ' pct=' + item.pct);
   document.getElementById('result').textContent = out.join('\n');
 }

@@ -40,6 +40,17 @@
     }
   });
 
+  // Forward settings changes (e.g. made in the options tab) to the panel page.
+  if (browser.storage && browser.storage.onChanged) {
+    browser.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      const ch = changes['ltrainer.settings'];
+      if (ch) {
+        window.postMessage({ ns: NS, kind: 'settings-changed', value: ch.newValue }, '*');
+      }
+    });
+  }
+
   // Toolbar popup -> toggle panel
   browser.runtime.onMessage.addListener(msg => {
     if (msg && msg.type === 'toggle-panel') {

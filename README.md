@@ -39,13 +39,26 @@ on Firefox restart).
   new shuffled session containing only the lines below 100%.
 - Sessions persist in `browser.storage.local` per chapter — reload the page
   and use **Resume saved** to continue.
+- **Spaced repetition:** completed lines enter a persistent catalog
+  (SM-2-lite scheduling by score: ≥90% grows fast, <50% lapses straight back
+  into the pool). By default, 100% lines are **not** scheduled — only lines
+  you miss enter the catalog, and a later 100% graduates the line out of it
+  (configurable in settings: never / only-after-a-miss / always). When lines
+  are due, the panel offers **⏰ Review N due**. The full catalog (all
+  chapters, due dates, reps/lapses) is listed in the extension settings page.
+- **Lifetime statistics:** every completed line (including perfect ones)
+  accumulates lifetime accuracy, misses, perfects, and lapses. The settings
+  page summarizes these per chapter and ranks weakest / strongest /
+  most-missed lines across all your studies.
 
 ### Settings
 
 - **Start lines from move 1** vs **from branch point**: in branch mode each
-  line starts at the position where it first leaves the chapter mainline,
-  skipping the shared trunk. Toggle in the panel dropdown or extension
-  settings. Applies to new sessions.
+  line starts at its deepest branch point (the last move where it departs
+  from the continuation above it), skipping shared prefixes — those are
+  still trained by the sibling line that takes the main continuation there.
+  Toggle in the panel dropdown or extension settings; switching mid-session
+  recomputes lines that haven't started yet.
 
 ### Notes / limitations (v0.1)
 

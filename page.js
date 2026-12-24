@@ -26,6 +26,14 @@
       if (d.error) p.reject(new Error(d.error)); else p.resolve(d.value);
     }
     if (d.kind === 'toggle-panel') togglePanel();
+    if (d.kind === 'settings-changed') {
+      const v = d.value || {};
+      if (v.mode === 'full' || v.mode === 'branch') settings.mode = v.mode;
+      if (['never', 'lapsed', 'always'].includes(v.schedulePerfect)) settings.schedulePerfect = v.schedulePerfect;
+      settings.hidden = !!v.hidden;
+      if (typeof modeSel !== 'undefined' && modeSel) modeSel.value = settings.mode;
+      setHidden(settings.hidden, false);
+    }
   });
   function storage(op, key, value) {
     const id = ++msgSeq;
@@ -39,17 +47,146 @@
   }
   const settingsKey = 'ltrainer.settings';
   const sessionKey = (studyId, chapterId) => `ltrainer.session.${studyId}.${chapterId}`;
-  let settings = { mode: 'full', hidden: false };
+  let settings = { mode: 'full', hidden: false, schedulePerfect: 'never' };
   async function loadSettings() {
     try {
       const v = await storage('get', settingsKey);
       if (v) {
         if (v.mode === 'full' || v.mode === 'branch') settings.mode = v.mode;
         settings.hidden = !!v.hidden;
+        if (['never', 'lapsed', 'always'].includes(v.schedulePerfect)) settings.schedulePerfect = v.schedulePerfect;
       }
     } catch (e) { /* keep defaults */ }
   }
   function saveSettings() { storage('set', settingsKey, settings).catch(() => {}); }
+
+  /* ---------------- spaced-repetition catalog ---------------- */
+  const catalogKey = 'ltrainer.catalog';
+  let catalog = {}; // key: studyId/chapterId/linePath -> scheduling entry
+  const statsKey = 'ltrainer.stats';
+  let lineStats = {}; // key: studyId/chapterId/linePath -> lifetime stats (all completions)
+  async function loadCatalog() {
+    try {
+      const v = await storage('get', catalogKey);
+      if (v && typeof v === 'object') catalog = v;
+    } catch (e) { /* start empty */ }
+    try {
+      const sv = await storage('get', statsKey);
+      if (sv && typeof sv === 'object') lineStats = sv;
+    } catch (e) { /* start empty */ }
+  }
+  function catalogKeyFor(studyId, chapterId, path) { return `${studyId}/${chapterId}/${path}`; }
+
+  /**
+   * Record a completed line: lifetime stats always; scheduling per the
+   * schedulePerfect decision. Reads the freshest catalog/stats from storage
+   * before writing — with whole-object writes from a stale in-memory cache,
+   * another tab's later write could resurrect graduated lines (observed
+   * in practice). Fire-and-forget from the finish path.
+   */
+  async function scheduleLine(item) {
+    if (!session || !item.done) return;
+    const now = Date.now();
+    const key = catalogKeyFor(session.studyId, session.chapterId, item.path);
+    let cat = catalog, stats = lineStats;
+    try {
+      const [c, s] = await Promise.all([storage('get', catalogKey), storage('get', statsKey)]);
+      if (c && typeof c === 'object') cat = c;
+      if (s && typeof s === 'object') stats = s;
+    } catch (e) { console.warn('[LTrainer] catalog/stats read failed, using cache', e); }
+    // Resolve storage keys leniently. Lichess tree node IDs (hence item.path)
+    // are NOT stable across page loads for the final segment(s) — observed
+    // in practice — so an exact key/path lookup can miss an existing entry
+    // and read as "no card", silently skipping graduation forever. Match by
+    // SAN sequence first (stable), then by label + path prefix for entries
+    // created before sans was stored. Found entries are re-keyed to today.
+    const sansKey = (item.sans || []).join(' ');
+    const matchesEntry = e => e && e.studyId === session.studyId && e.chapterId === session.chapterId && (
+      e.path === item.path ||
+      (e.sansKey && e.sansKey === sansKey) ||
+      (e.sans && e.sans.join(' ') === sansKey) ||
+      (e.label === C.lineLabel(item) && e.path && e.path.length === item.path.length &&
+        e.path.slice(0, -4) === item.path.slice(0, -4))
+    );
+    const resolveKey = obj => {
+      if (obj[key]) return key;
+      return Object.keys(obj).find(k => matchesEntry(obj[k])) || key;
+    };
+    const catKey = resolveKey(cat);
+    const stKey = resolveKey(stats);
+    if (catKey !== key) console.warn('[LTrainer] catalog key mismatch resolved', key, '->', catKey);
+    const recordedStats = {
+      ...C.recordLineStats(stats[stKey], item.pct, item.totalUserMoves, C.itemCorrect(item), now),
+      studyId: session.studyId, chapterId: session.chapterId,
+      chapterName: session.chapterName, path: item.path, label: C.lineLabel(item),
+      sans: item.sans, sansKey,
+    };
+    if (stKey !== key) delete stats[stKey];
+    stats[key] = recordedStats;
+    const decision = C.scheduleDecision(settings.schedulePerfect, item.pct, !!cat[catKey]);
+    if (decision === 'graduate') {
+      delete cat[catKey];
+    } else if (decision === 'schedule') {
+      const prev = cat[catKey];
+      if (catKey !== key) delete cat[catKey];
+      cat[key] = {
+        ...C.scheduleReview(prev || C.newCard(now), item.pct, now),
+        studyId: session.studyId, chapterId: session.chapterId,
+        chapterName: session.chapterName, path: item.path, label: C.lineLabel(item),
+        sans: item.sans, sansKey,
+      };
+    }
+    try { await storage('set', statsKey, stats); } catch (e) { console.warn('[LTrainer] stats write failed', e); }
+    if (decision !== 'skip') {
+      try { await storage('set', catalogKey, cat); } catch (e) { console.warn('[LTrainer] catalog write failed', e); }
+    }
+    catalog = cat;
+    lineStats = stats;
+    // Read back to prove the write landed in the storage settings reads.
+    let verified = decision === 'skip';
+    try {
+      const check = await storage('get', catalogKey);
+      const present = !!(check && Object.values(check).some(matchesEntry));
+      verified = decision === 'graduate' ? !present : decision === 'schedule' ? present : true;
+      if (!verified) console.warn('[LTrainer] catalog verification failed', { decision, catKey, present });
+    } catch (e) { console.warn('[LTrainer] catalog verify read failed', e); }
+    return { decision, verified };
+  }
+
+  function duePathsForChapter() {
+    let sid, cid;
+    if (session) { sid = session.studyId; cid = session.chapterId; }
+    else if (analysis) { const info = studyInfo(analysis); sid = info.studyId; cid = info.chapterId; }
+    if (!sid || !cid) return [];
+    const now = Date.now();
+    // Resolve stored paths against today's tree: Lichess node IDs can drift
+    // between page loads (see scheduleLine), so match by SAN sequence, then
+    // label + path-prefix for legacy entries without sans stored.
+    let lines = [];
+    try { if (analysis && analysis.tree) lines = collectLines(); } catch (e) { /* use stored paths */ }
+    const bySans = new Map(lines.map(l => [l.nodes.map(n => n.san).join(' '), l.path]));
+    const byPath = new Map(lines.map(l => [l.path, l.path]));
+    const orientation = session ? session.orientation : (analysis ? studyInfo(analysis).orientation : 'white');
+    const rootPly = analysis && analysis.tree && analysis.tree.root ? analysis.tree.root.ply : 0;
+    const modeNow = session ? session.mode : settings.mode;
+    const resolve = e => {
+      const sk = e.sansKey || (e.sans ? e.sans.join(' ') : null);
+      if (sk && bySans.has(sk)) return bySans.get(sk);
+      if (byPath.has(e.path)) return e.path;
+      const cand = lines.find(l => e.path && l.path.length === e.path.length &&
+        l.path.slice(0, -4) === e.path.slice(0, -4) &&
+        C.labelFor(l, modeNow, orientation, rootPly) === e.label);
+      return cand ? cand.path : null;
+    };
+    const out = [];
+    for (const e of Object.values(catalog)) {
+      if (e && e.studyId === sid && e.chapterId === cid && C.isDue(e, now)) {
+        const p = resolve(e);
+        if (p) out.push(p);
+      }
+    }
+    return out;
+  }
 
   /* ---------------- session state ---------------- */
   let session = null;      // core session object (plain JSON)
@@ -74,6 +211,7 @@
   let patchedGp = null;
 
   const askedSolution = new Set(); // position paths where solution was viewed
+  let replaying = false; // true during an unscored replay pass of the current line
   let prevPath = '';
   let positioning = false;
   let awaitingAdvance = false;
@@ -158,6 +296,7 @@
 
     if (state.init && awaitingAdvance && !positioning) {
       awaitingAdvance = false;
+      state.feedback = 'end'; // interim until the deferred advance runs
       g.state = state;
       // Defer: jumping inside makeState would re-enter Lichess's jump path.
       setTimeout(() => advanceToNext(), 0);
@@ -188,7 +327,7 @@
     }
 
     // ---- scoring (first attempt per user-move position only) ----
-    if (!positioning && !navigateBack && currentItem && !currentItem.done) {
+    if (!positioning && !navigateBack && !replaying && currentItem && !currentItem.done) {
       const parWasMyMove = positionColor(parNode) === session.orientation;
       if (state.feedback === 'bad' && parWasMyMove) {
         if (C.recordResult(currentItem, parPath, false)) { saveSession(); refreshPanelStats(); }
@@ -202,8 +341,28 @@
     g.state = state;
 
     // ---- line completion ----
-    if (state.feedback === 'end' && onTarget && a.path === currentItem.path && !currentItem.done && !positioning) {
+    if (state.feedback === 'end' && onTarget && a.path === currentItem.path && !positioning && replaying) {
+      // Unscored practice pass finished: keep the recorded score untouched.
+      awaitingAdvance = true;
+      setStatus('Replay finished (unscored) — Next line when ready.');
+      refreshPanelStats();
+    } else if (state.feedback === 'end' && onTarget && a.path === currentItem.path && !currentItem.done && !positioning) {
       C.finishItem(currentItem);
+      const doneItem = currentItem;
+      Promise.resolve(scheduleLine(doneItem)).then(res => {
+        if (currentItem !== doneItem || !res) return;
+        if (res.decision === 'graduate') {
+          setStatus(res.verified
+            ? `${doneItem.pct}% — graduated from the review pool ✓`
+            : `⚠ ${doneItem.pct}%, but the catalog still lists this line — see console (filter LTrainer)`);
+        } else if (res.decision === 'schedule') {
+          setStatus(res.verified
+            ? `Scored ${doneItem.pct}% — scheduled for review ✓`
+            : `⚠ Scored ${doneItem.pct}%, but the catalog write could not be verified — see console (filter LTrainer)`);
+        } else if (res.decision === 'skip') {
+          setStatus(`${doneItem.pct}% — perfect lines aren't scheduled ✓`);
+        }
+      }).catch(e => console.warn('[LTrainer] scheduleLine failed', e));
       awaitingAdvance = true;
       saveSession();
       refreshPanelStats();
@@ -266,9 +425,10 @@
     return C.enumerateLeafLines(analysis.tree.root, analysis);
   }
 
-  function startLine(index) {
+  function startLine(index, opts) {
     const item = session.items[index];
     if (!item) return;
+    replaying = !!(opts && opts.replay);
     currentItem = item;
     session.currentIndex = index;
     askedSolution.clear();
@@ -276,6 +436,12 @@
     positioning = true;
     prevPath = item.startPath || '';
     analysis.userJump(item.startPath || '');
+    // Lichess skips onJump (hence makeState) when the jump path is unchanged
+    // — e.g. starting a root line while already at the root — which would
+    // leave stale/undefined feedback and a locked board. Force it; the
+    // positioning flag suppresses scoring/finalization for this recompute.
+    ourMakeState();
+    if (gp && typeof gp.redraw === 'function') gp.redraw();
     setTimeout(() => { positioning = false; }, 60);
     saveSession();
     renderList();
@@ -284,11 +450,17 @@
 
   function advanceToNext() {
     if (!session || session.status !== 'active') return;
+    const n = session.items.length;
+    // Wrap around: lines skipped earlier in the session come back before
+    // the session is finished.
     let nxt = -1;
-    for (let i = session.currentIndex + 1; i < session.items.length; i++) {
+    for (let off = 1; off < n; off++) {
+      const i = (session.currentIndex + off) % n;
       if (!session.items[i].done) { nxt = i; break; }
     }
     if (nxt === -1) {
+      const cur = session.items[session.currentIndex];
+      if (cur && !cur.done) { startLine(session.currentIndex); return; } // only the current line remains
       finishSession('finished');
       showReport();
       return;
@@ -296,11 +468,62 @@
     startLine(nxt);
   }
 
+  function jumpToLine(idx) {
+    if (!session) return;
+    const it = session.items[idx];
+    if (!it) return;
+    const live = session.status === 'active' && !!currentItem;
+    if (!live) {
+      // Saved session, not running: clicking a row resumes the session at
+      // that line (and re-syncs the board to its start).
+      if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first.'); return; }
+      session.status = 'active';
+      if (it.done) {
+        startLine(idx, { replay: true });
+        setStatus(`Replaying line ${idx + 1} (unscored) — Next line when done.`);
+      } else {
+        startLine(idx);
+        setStatus(`Resumed at line ${idx + 1} of ${session.items.length}.`);
+      }
+      renderControls(true);
+      return;
+    }
+    if (idx === session.currentIndex) {
+      if (it.done) replayCurrentLine(); // clicking the just-finished line replays it
+      return;
+    }
+    if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first.'); return; }
+    if (it.done) {
+      // Going back to a completed line: unscored replay, score preserved.
+      startLine(idx, { replay: true });
+      setStatus(`Replaying line ${idx + 1} (unscored) — Next line when done.`);
+    } else {
+      startLine(idx);
+      setStatus(`Jumped to line ${idx + 1} of ${session.items.length}.`);
+    }
+  }
+
+  /** Restart the current line as unscored practice: recorded results and
+   *  any already-earned scheduling are preserved; moves in the replay do
+   *  not count toward the line's score. */
+  function replayCurrentLine() {
+    if (!sessionActive()) return;
+    if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first.'); return; }
+    startLine(session.currentIndex, { replay: true });
+    setStatus('Replaying this line (unscored) — Next line when done.');
+  }
+
   function finishSession(status) {
     if (!session) return;
     session.status = status;
     saveSession();
     unpatchGp();
+    // Restore Lichess's native lesson state at the current position so the
+    // board doesn't stay frozen in our last feedback state.
+    try {
+      const g = analysis && typeof analysis.gamebookPlay === 'function' ? analysis.gamebookPlay() : null;
+      if (g) { if (g.makeState) g.makeState(); if (g.redraw) g.redraw(); }
+    } catch (e) { /* native state refresh is best-effort */ }
     currentItem = null;
     renderControls();
     renderList();
@@ -327,17 +550,41 @@
 
   /** Sessions saved before labels existed have no per-item label; recompute
    *  them from the live chapter tree (matched by line path). */
+  /**
+   * Remap a saved session's items onto today's tree. Lichess node IDs can
+   * drift between page loads (final segment(s) differ), which would leave
+   * stored paths/start positions pointing at wrong nodes after a reload.
+   * Match by exact path, then SAN sequence, then unique path-prefix.
+   * Completed items keep their recorded results; only path-derived
+   * fields (path/start/userPositions/label) are refreshed.
+   */
   function backfillLabels(sess) {
-    if (!sess || !analysis || !analysis.tree) return;
-    const byPath = new Map(collectLines().map(l => [l.path, l]));
+    if (!sess || !analysis || !analysis.tree || !Array.isArray(sess.items)) return;
+    let lines;
+    try { lines = collectLines(); } catch (e) { return; }
+    const rootPly = analysis.tree.root.ply;
+    const byPath = new Map(lines.map(l => [l.path, l]));
+    const bySans = new Map(lines.map(l => [l.nodes.map(n => n.san).join(' '), l]));
+    const byPrefix = new Map();
+    for (const l of lines) {
+      const k = `${l.path.length}|${l.path.slice(0, -4)}`;
+      byPrefix.set(k, byPrefix.has(k) ? null : l);
+    }
     let changed = false;
     for (const it of sess.items) {
-      if (it.label) continue;
-      const line = byPath.get(it.path);
-      if (line) {
-        it.label = C.labelFor(line, sess.mode, sess.orientation, analysis.tree.root.ply);
-        changed = true;
-      }
+      const sk = (it.sans || []).join(' ');
+      let line = byPath.get(it.path) || (sk ? bySans.get(sk) : null) ||
+        byPrefix.get(`${it.path.length}|${it.path.slice(0, -4)}`) || null;
+      if (!line) continue;
+      const newStart = C.startPathFor(line, sess.mode);
+      const newLabel = C.labelFor(line, sess.mode, sess.orientation, rootPly);
+      if (it.path !== line.path || it.startPath !== newStart || it.label !== newLabel) changed = true;
+      it.path = line.path;
+      it.startPath = newStart;
+      it.userPositions = C.userMovePositions(line, sess.mode, sess.orientation, rootPly);
+      it.totalUserMoves = it.userPositions.length;
+      it.lastDivergenceDepth = line.lastDivergenceDepth || 0;
+      it.label = newLabel;
     }
     if (changed) saveSession();
   }
@@ -376,6 +623,31 @@
     renderControls();
   }
 
+  /** Clear this session's progress and start it over with the same line
+   *  set (including review-session subsets), reshuffled. Catalog entries
+   *  already scheduled are kept. */
+  function restartSession() {
+    if (!session || session.status !== 'active') return;
+    if (!patchGp()) { setStatus('Open this chapter as an interactive lesson first.'); return; }
+    for (const it of session.items) {
+      it.results = {};
+      it.done = false;
+      it.pct = null;
+    }
+    // Recompute start positions under the current settings (results are
+    // cleared, so every line counts as not-yet-started), then reshuffle.
+    currentItem = null;
+    applyModeToUpcomingItems(settings.mode);
+    session.items = C.fisherYates(session.items, Math.random);
+    session.order = session.items.map(i => i.path);
+    session.currentIndex = 0;
+    session.startedAt = Date.now();
+    saveSession();
+    startLine(0);
+    setStatus(`Session restarted: ${session.items.length} lines, reshuffled.`);
+    renderControls(true);
+  }
+
   /* ---------------- panel UI ---------------- */
   const host = document.createElement('div');
   host.id = 'ltrainer-host';
@@ -391,9 +663,14 @@
       .head { display:flex; align-items:center; gap:8px; padding:8px 10px; background:#322f2c;
         cursor:pointer; user-select:none; }
       .head b { flex:1; font-size:13px; letter-spacing:.02em; }
+      .build { color:#9a958f; font-weight:400; font-size:11px; }
       .chev { transition: transform .15s; opacity:.75; }
       .collapsed .chev { transform: rotate(-90deg); }
       .body { padding:10px; overflow-y:auto; min-height:0; }
+      #reviewView { display:none; }
+      .panel.reviewing #mainBody { display:none; }
+      .panel.reviewing #reviewView { display:block; }
+      .revHead { font-weight:700; margin:10px 0 2px; color:#cfc9c2; font-size:12px; }
       .collapsed .body { display:none; }
       .row { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0; align-items:center; }
       button { background:#3d9a50; color:#fff; border:0; border-radius:6px; padding:6px 10px;
@@ -413,21 +690,17 @@
       ol.lines li.current { background:rgba(61,154,80,.28); outline:1px solid #3d9a50; }
       ol.lines li.done { opacity:.92; }
       ol.lines li.clickable { cursor:pointer; }
+      ol.lines li.clickable:hover { background:rgba(255,255,255,.09); }
+      ol.lines li.skipped .lab { color:#d8c49a; }
       .idx { color:#9a958f; font-size:11px; min-width:22px; text-align:right; }
       .lab { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .pct { font-weight:700; min-width:52px; text-align:right; font-size:12px; }
       .g { color:#7fd488; } .y { color:#e3d97a; } .o { color:#f0a35e; } .r { color:#f08a7d; }
       .hint { font-size:11px; color:#9a958f; margin-top:6px; }
-      .modalwrap { position:fixed; inset:0; background:rgba(0,0,0,.55); display:flex;
-        align-items:center; justify-content:center; }
-      .modal { width:min(720px,94vw); max-height:88vh; overflow:auto; background:#262421;
-        border:1px solid #4a4643; border-radius:12px; padding:16px; }
-      .modal pre { white-space:pre-wrap; font:12px/1.5 ui-monospace, monospace; background:#1c1a18;
-        padding:12px; border-radius:8px; }
     </style>
     <div class="panel" id="panel">
-      <div class="head" id="head"><b>♟ Variation Trainer</b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
-      <div class="body">
+      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 2</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
+      <div class="body" id="mainBody">
         <div class="row">
           <label for="modeSel">Start lines:</label>
           <select id="modeSel">
@@ -439,10 +712,18 @@
         <div class="stats" id="stats">Loading…</div>
         <div class="status" id="status"></div>
         <ol class="lines" id="list"></ol>
-        <div class="hint">First attempt per move counts. “View the solution” = a miss for that move, then keep playing the line. Wrong moves retry automatically.</div>
       </div>
+    <div class="body" id="reviewView">
+      <div class="row"><button id="revBack" class="secondary">← Back</button><b id="revTitle">Retrain lines</b></div>
+      <div id="revList"></div>
+      <div class="row">
+        <button id="revTrainAll">Train all below 100%</button>
+        <button id="revCopy" class="secondary">Copy text report</button>
+        <button id="revDownload" class="secondary">Download .txt</button>
+      </div>
+      <div class="hint">Click a line to retrain just that one. Lines below 50% are due now in spaced repetition.</div>
     </div>
-    <div id="modal"></div>`;
+    </div>`;
   document.documentElement.appendChild(host);
 
   // Slim reopen tab, visible only while the panel is hidden entirely.
@@ -460,21 +741,84 @@
   const panelEl = $('#panel');
   $('#head').addEventListener('click', () => panelEl.classList.toggle('collapsed'));
   const modeSel = $('#modeSel');
+  /**
+   * Recompute start position / move counts for lines that have not been
+   * started yet, when the start-mode setting changes mid-session. The
+   * current line (if any) keeps its original terms so its scoring stays
+   * consistent; completed lines keep their historical denominators.
+   * Returns how many upcoming lines were recomputed.
+   */
+  function applyModeToUpcomingItems(mode) {
+    if (!session || !analysis || !analysis.tree) return 0;
+    const linesByPath = new Map(collectLines().map(l => [l.path, l]));
+    const rootPly = analysis.tree.root.ply;
+    let changed = 0;
+    const kept = [];
+    for (const it of session.items) {
+      const eligible = it !== currentItem && !it.done && Object.keys(it.results).length === 0;
+      if (eligible) {
+        const line = linesByPath.get(it.path);
+        if (line) {
+          it.startPath = C.startPathFor(line, mode);
+          it.userPositions = C.userMovePositions(line, mode, session.orientation, rootPly);
+          it.totalUserMoves = it.userPositions.length;
+          changed++;
+          if (it.totalUserMoves === 0) continue; // no moves for the user from here: drop the line
+        }
+      }
+      kept.push(it);
+    }
+    session.items = kept;
+    const curIdx = currentItem ? kept.indexOf(currentItem) : session.currentIndex;
+    session.currentIndex = curIdx >= 0 ? curIdx : 0;
+    session.order = kept.map(i => i.path);
+    session.mode = mode;
+    if (changed) {
+      saveSession();
+      renderList();
+      refreshPanelStats();
+      renderControls(true);
+    }
+    return changed;
+  }
+
   modeSel.addEventListener('change', () => {
     settings.mode = modeSel.value;
     saveSettings();
-    setStatus('Start-at setting saved: ' + (settings.mode === 'branch' ? 'from branch point' : 'from move 1') + ' (applies to new sessions).');
+    const changed = applyModeToUpcomingItems(settings.mode);
+    const label = settings.mode === 'branch' ? 'from branch point' : 'from move 1';
+    setStatus(changed
+      ? `Start-at changed to ${label} — ${changed} upcoming line${changed === 1 ? '' : 's'} updated (current line unchanged).`
+      : `Start-at setting saved: ${label}.`);
   });
 
-  function setHidden(h) {
+  function setHidden(h, save) {
     settings.hidden = !!h;
     host.style.display = h ? 'none' : '';
     chip.style.display = h ? '' : 'none';
-    saveSettings();
+    if (save !== false) saveSettings();
     if (!h) positionPanel();
   }
   function togglePanel() { setHidden(!settings.hidden); }
   $('#hideBtn').addEventListener('click', ev => { ev.stopPropagation(); setHidden(true); });
+  $('#revBack').addEventListener('click', () => hideReviewScreen());
+  $('#revTrainAll').addEventListener('click', () => {
+    hideReviewScreen();
+    startNewSession(reviewPaths.slice());
+  });
+  $('#revCopy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(buildReportText()); setStatus('Report copied to clipboard.'); }
+    catch (e) { setStatus('Copy failed — clipboard unavailable.'); }
+  });
+  $('#revDownload').addEventListener('click', () => {
+    const blob = new Blob([buildReportText()], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'variation-trainer-report.txt';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  });
 
   /**
    * Dock the panel in the gutter right of the board when there is room
@@ -514,9 +858,10 @@
     const box = $('#controls');
     if (!box) return;
     const live = !!(session && session.status === 'active' && currentItem);
+    const duePaths = live ? [] : duePathsForChapter();
     const sig = session
-      ? `${session.status}|${session.currentIndex}|${session.items.filter(i => i.done).length}|${live ? 'live' : 'idle'}`
-      : 'none';
+      ? `${session.status}|${session.currentIndex}|${session.items.filter(i => i.done).length}|${live ? 'live' : 'idle'}|due=${duePaths.length}`
+      : `none|due=${duePaths.length}`;
     if (!force && sig === controlsSignature) return;
     controlsSignature = sig;
     // A saved session with status 'active' is NOT live after a page reload
@@ -527,8 +872,11 @@
     if (!live) {
       html += '<button id="btnStart">▶ Start shuffled session</button>';
       if (resumable || hasSaved) html += '<button id="btnResume" class="secondary">Resume saved</button>';
+      if (duePaths.length) html += `<button id="btnReview" class="secondary">⏰ Review ${duePaths.length} due</button>`;
     } else {
       html += '<button id="btnNext" class="secondary">Next line ⟶</button>';
+      html += '<button id="btnReplay" class="secondary">↺ Replay line</button>';
+      html += '<button id="btnRestart" class="secondary">↺ Restart</button>';
       html += '<button id="btnEnd" class="danger">End session early</button>';
     }
     if (session && session.items.length) html += '<button id="btnReport" class="secondary">Report</button>';
@@ -536,7 +884,13 @@
     const on = (id, fn) => { const el = box.querySelector('#' + id); if (el) el.addEventListener('click', fn); };
     on('btnStart', () => startNewSession(null));
     on('btnResume', () => resumeSession());
+    on('btnReview', () => startNewSession(duePathsForChapter()));
     on('btnNext', () => { finishCurrentIfAtEnd(); advanceToNext(); });
+    on('btnReplay', () => replayCurrentLine());
+    on('btnRestart', () => {
+      if (!confirm('Restart this session from the beginning? Session progress will be cleared and lines reshuffled. Spaced-repetition scheduling already earned is kept.')) return;
+      restartSession();
+    });
     on('btnEnd', () => {
       if (!session) return;
       if (!confirm('End this session early? You will get the report for lines attempted so far.')) return;
@@ -549,6 +903,7 @@
   function finishCurrentIfAtEnd() {
     if (currentItem && !currentItem.done && analysis && analysis.path === currentItem.path) {
       C.finishItem(currentItem);
+      scheduleLine(currentItem);
       saveSession();
     }
   }
@@ -562,6 +917,8 @@
     }
     const st = C.overallStats(session);
     let txt = `<b>${st.completedLines}/${st.totalLines}</b> lines done · weighted <b>${st.weighted}%</b> · mean <b>${st.mean}%</b>`;
+    const due = duePathsForChapter().length;
+    if (due && !(session.status === 'active' && currentItem)) txt += `<br>⏰ <b>${due}</b> line${due === 1 ? '' : 's'} due for review`;
     if (currentItem && !currentItem.done) {
       txt += `<br>Current line: ${C.itemCorrect(currentItem)}/${C.itemAttempted(currentItem)} so far (${C.itemPct(currentItem)}% of line)`;
     }
@@ -583,45 +940,83 @@
       else right = '<span class="pct" style="color:#9a958f">—</span>';
       const label = esc(C.lineLabel(it));
       const moveCount = it.totalUserMoves || 0;
-      const title = esc(`${C.lineLabel(it)} · ${moveCount} moves`);
-      return `<li class="${it.done ? 'done' : ''} ${i === curIdx ? 'current' : ''}"><span class="idx">${i + 1}.</span><span class="lab" title="${title}">${label}</span><span class="cnt">${moveCount} moves</span>${right}</li>`;
+      const skipped = !it.done && curIdx >= 0 && i < curIdx;
+      const clickable = it.done || i !== curIdx; // idle saved rows resume on click (see jumpToLine)
+      let title = `${C.lineLabel(it)} · ${moveCount} moves`;
+      if (it.done) title += ' · click to replay (unscored)';
+      else if (skipped) title += ' · skipped — click to go back';
+      else if (clickable) title += ' · click to jump here';
+      return `<li data-idx="${i}" class="${it.done ? 'done' : ''} ${i === curIdx ? 'current' : ''} ${skipped ? 'skipped' : ''} ${clickable ? 'clickable' : ''}"><span class="idx">${i + 1}.</span><span class="lab" title="${esc(title)}">${label}</span><span class="cnt">${moveCount} moves</span>${right}</li>`;
     }).join('');
+    list.querySelectorAll('li.clickable').forEach(el => {
+      el.addEventListener('click', () => jumpToLine(+el.dataset.idx));
+    });
   }
 
-  function showReport() {
-    const modal = $('#modal');
-    if (!modal || !session) return;
-    const report = C.formatReport(session);
-    const worstPaths = session.items.filter(i => i.done && i.pct < 100).map(i => i.path);
-    modal.innerHTML = `
-      <div class="modalwrap"><div class="modal">
-        <h3 style="margin-top:0">Session report — ${esc(session.chapterName || '')}</h3>
-        <pre id="repText">${esc(report)}</pre>
-        <div class="row">
-          <button id="repCopy">Copy report</button>
-          <button id="repDownload" class="secondary">Download .txt</button>
-          ${worstPaths.length ? '<button id="repRetrain" class="secondary">New session: lines below 100%</button>' : ''}
-          <button id="repClose" class="secondary">Close</button>
-        </div>
-      </div></div>`;
-    const close = () => { modal.innerHTML = ''; };
-    modal.querySelector('#repClose').addEventListener('click', close);
-    modal.querySelector('#repCopy').addEventListener('click', async () => {
-      try { await navigator.clipboard.writeText(report); setStatus('Report copied to clipboard.'); }
-      catch (e) { setStatus('Copy failed — select the report text manually.'); }
-    });
-    modal.querySelector('#repDownload').addEventListener('click', () => {
-      const blob = new Blob([report], { type: 'text/plain' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'variation-trainer-report.txt';
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 2000);
-    });
-    const retrain = modal.querySelector('#repRetrain');
-    if (retrain) retrain.addEventListener('click', () => { close(); startNewSession(worstPaths); });
+  function buildReportText() {
+    if (!session) return '';
+    const now = Date.now();
+    const scheduleNotes = session.items
+      .filter(i => i.done)
+      .sort((a, b) => a.pct - b.pct)
+      .map(it => {
+        const e = catalog[catalogKeyFor(session.studyId, session.chapterId, it.path)];
+        if (!e) return null;
+        const when = e.dueAt <= now
+          ? 'due now — back in your review pool'
+          : `in ${Math.max(1, Math.ceil((e.dueAt - now) / C.DAY_MS))}d`;
+        return `${C.lineLabel(it)}: ${it.pct}% — next review ${when}`;
+      })
+      .filter(Boolean);
+    return C.formatReport(session, scheduleNotes);
   }
+
+  /* -------- review screen (replaces the old text-report modal) -------- */
+  let reviewPaths = [];
+  function showReviewScreen() {
+    if (!session) return;
+    panelEl.classList.remove('collapsed');
+    renderReviewList();
+    panelEl.classList.add('reviewing');
+  }
+  function hideReviewScreen() { panelEl.classList.remove('reviewing'); }
+  function renderReviewList() {
+    const box = $('#revList');
+    if (!box || !session) return;
+    const now = Date.now();
+    const below = session.items
+      .filter(i => i.done && i.pct < 100)
+      .sort((a, b) => (a.pct - b.pct) || (b.totalUserMoves - a.totalUserMoves));
+    reviewPaths = below.map(i => i.path);
+    const titleEl = $('#revTitle');
+    if (titleEl) titleEl.textContent = below.length ? `Retrain ${below.length} line${below.length === 1 ? '' : 's'} below 100%` : 'Retrain lines';
+    const trainAll = $('#revTrainAll');
+    if (trainAll) trainAll.style.display = below.length ? '' : 'none';
+    if (!below.length) {
+      box.innerHTML = '<p class="hint" style="margin:8px 0">Every completed line is at 100% — nothing to retrain from this session.</p>';
+      return;
+    }
+    const rowFor = it => {
+      const e = catalog[catalogKeyFor(session.studyId, session.chapterId, it.path)];
+      const due = e && e.dueAt <= now ? '<span class="cnt">due now</span>' : '';
+      const title = `${C.lineLabel(it)} · ${it.totalUserMoves} moves · ${it.pct}% (${C.itemCorrect(it)}/${it.totalUserMoves}) — click to retrain`;
+      return `<li class="clickable" data-path="${esc(it.path)}"><span class="pct ${pctClass(it.pct)}">${it.pct}%</span><span class="lab" title="${esc(title)}">${esc(C.lineLabel(it))}</span><span class="cnt">${it.totalUserMoves} moves</span>${due}</li>`;
+    };
+    const dueNow = below.filter(i => i.pct < 50);
+    const rest = below.filter(i => i.pct >= 50);
+    let html = '';
+    if (dueNow.length) html += `<div class="revHead">Due now</div><ol class="lines">${dueNow.map(rowFor).join('')}</ol>`;
+    if (rest.length) html += `<div class="revHead">Below 100%</div><ol class="lines">${rest.map(rowFor).join('')}</ol>`;
+    box.innerHTML = html;
+    box.querySelectorAll('li.clickable').forEach(el => {
+      el.addEventListener('click', () => {
+        hideReviewScreen();
+        startNewSession([el.dataset.path]);
+      });
+    });
+  }
+
+  function showReport() { showReviewScreen(); }
 
   /* ---------------- boot / polling ---------------- */
   let lastChapterKey = null;
@@ -640,6 +1035,16 @@
     }
     if (session && session.status === 'active' && currentItem) patchGp();
     else if (session) { /* keep panel state; do not patch */ }
+    // Idle (saved session not resumed, or none): ensure Lichess's own
+    // gamebook state is initialized for the current path so the board is
+    // playable in native lesson mode. A same-path jump to the root never
+    // triggers makeState on its own, which can leave the board locked.
+    if (!(session && session.status === 'active' && currentItem)) {
+      const gNow = a && typeof a.gamebookPlay === 'function' ? a.gamebookPlay() : null;
+      if (gNow && (!gNow.state || gNow.state.feedback === undefined)) {
+        try { gNow.makeState(); } catch (e) { /* best-effort */ }
+      }
+    }
     // If a session is active in memory for this chapter, ensure list reflects it.
     if (session && loadedForChapter === key) { renderControls(); }
     positionPanel();
@@ -647,6 +1052,7 @@
 
   (async () => {
     await loadSettings();
+    await loadCatalog();
     modeSel.value = settings.mode;
     setHidden(!!settings.hidden);
     setInterval(poll, 600);
@@ -657,5 +1063,6 @@
     getSession: () => session,
     getAnalysis: () => analysis,
     startNewSession, resumeSession, showReport,
+    getCatalog: () => catalog, duePathsForChapter, getStats: () => lineStats,
   };
 })();

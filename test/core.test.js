@@ -2,18 +2,24 @@
 const assert = require('node:assert');
 const C = require('../core.js');
 
-// Build a mock tree: 1.e4 e5 2.Nf3 Nc6 3.d4 { exd4 4.Nxd4 Nxd4 5.Qxd4 c5 6.Qe3 | d5 4.Nxe5 }
+// Build a mock tree: 1.e4 e5 2.Nf3 Nc6 3.d4 { exd4 4.Nxd4 Nxd4 5.Qxd4 c5 6.Qe3
+//   | d5 4.Nxe5 { dxe4 5.e5 | Qxd5 5.Qxd5 } }   // last line has a nested sub-variation
 // Node ids are 2-char origin squares (like Lichess); ply counts moves.
 function n(id, san, uci, ply, children = []) {
   return { id, san, uci, ply, children, gamebook: {} };
 }
 const leafMain = n('Qd', 'Qe3', 'd4e3', 11);
-const leafVar = n('N4', 'Nxe5', 'd4e5', 9);
+// Nested sub-variation under 3...d5: 4.Nxe5 { dxe4 5.e5 | Qxd5 5.Qxd5 }
+const qxd5w = n('Qd', 'Qxd5', 'd1d5', 9);
+const qxd5b = n('Qd', 'Qxd5', 'd8d5', 8, [qxd5w]);
+const e5w = n('e4', 'e5', 'e4e5', 9);
+const dxe4 = n('d5', 'dxe4', 'd5e4', 8, [e5w]);
+const nxe5 = n('N4', 'Nxe5', 'd4e5', 7, [dxe4, qxd5b]);
 const c5 = n('c7', 'c5', 'c7c5', 10, [leafMain]);
 const qxd4 = n('Qd', 'Qxd4', 'd1d4', 9, [c5]);
 const nxd4b = n('Nc', 'Nxd4', 'c6d4', 8, [qxd4]);
 const nxd4w = n('Nf', 'Nxd4', 'f3d4', 7, [nxd4b]);
-const d5 = n('d7', 'd5', 'd7d5', 6, [leafVar]);
+const d5 = n('d7', 'd5', 'd7d5', 6, [nxe5]);
 const exd4 = n('e5', 'exd4', 'e5d4', 6, [nxd4w]);
 const d4 = n('d2', 'd4', 'd2d4', 5, [exd4, d5]);
 const nc6 = n('Nb', 'Nc6', 'b8c6', 4, [d4]);
@@ -27,15 +33,20 @@ nxd4w.children.push({ id: 'zz', san: 'zz', uci: 'a1a2', ply: 8, children: [] });
 const fakeAnalysis = { visibleChildren: node => (node.children || []).filter(k => !k.comp) };
 
 const lines = C.enumerateLeafLines(root, fakeAnalysis);
-assert.strictEqual(lines.length, 2, 'two leaf lines');
-const main = lines.find(l => l.sans === undefined && l.nodes.at(-1).san === 'Qe3');
-const varl = lines.find(l => l.nodes.at(-1).san === 'Nxe5');
-assert.ok(main && varl);
+assert.strictEqual(lines.length, 3, 'three leaf lines');
+const main = lines.find(l => l.nodes.at(-1).san === 'Qe3');
+const dxLeaf = lines.find(l => l.nodes.at(-1).san === 'e5');
+const varl = lines.find(l => l.nodes.at(-1).san === 'Qxd5' && l.nodes.length === 9);
+assert.ok(main && varl && dxLeaf);
 assert.strictEqual(main.divergenceDepth, 0, 'mainline leaf diverges never');
+assert.strictEqual(main.lastDivergenceDepth, 0);
 assert.strictEqual(varl.divergenceDepth, 5, 'variation diverges after 3.d4 (5 ply)');
+assert.strictEqual(varl.lastDivergenceDepth, 7, 'nested leaf last diverges at 5...Qxd5 (depth 7)');
+assert.strictEqual(dxLeaf.lastDivergenceDepth, 5, 'first-child sub-line last diverges at 3...d5');
 
 assert.strictEqual(C.startPathFor(varl, 'full'), '');
-assert.strictEqual(C.startPathFor(varl, 'branch'), varl.nodes.slice(0, 5).map(x => x.id).join(''));
+assert.strictEqual(C.startPathFor(varl, 'branch'), varl.nodes.slice(0, 7).map(x => x.id).join(''), 'branch mode starts at LAST branch point');
+assert.strictEqual(C.startPathFor(dxLeaf, 'branch'), dxLeaf.nodes.slice(0, 5).map(x => x.id).join(''));
 assert.strictEqual(C.startPathFor(main, 'branch'), '');
 
 const rng = () => 0; // deterministic shuffle (always j=0)
@@ -43,13 +54,15 @@ const sFull = C.createSession({
   studyId: 'S', chapterId: 'C', chapterName: 'Test', mode: 'full',
   orientation: 'white', rootPly: 0, lines, rng,
 });
-assert.strictEqual(sFull.items.length, 2);
+assert.strictEqual(sFull.items.length, 3);
 const varItem = sFull.items.find(i => i.path === varl.path);
 const mainItem = sFull.items.find(i => i.path === main.path);
-assert.strictEqual(varItem.label, '3...d5', 'variation labelled by defining opponent move');
+const dxItem = sFull.items.find(i => i.path === dxLeaf.path);
+assert.strictEqual(varItem.label, '4...Qxd5', 'nested variation labelled by last defining opponent move');
+assert.strictEqual(dxItem.label, '3...d5', 'sibling sub-line keeps first-divergence label');
 assert.strictEqual(mainItem.label, 'Initial Position', 'mainline labelled Initial Position');
-assert.strictEqual(C.lineLabel(varItem), '3...d5');
-assert.strictEqual(varItem.totalUserMoves, 4, 'white moves: e4 Nf3 d4 Nxe5');
+assert.strictEqual(C.lineLabel(varItem), '4...Qxd5');
+assert.strictEqual(varItem.totalUserMoves, 5, 'white moves: e4 Nf3 d4 Nxe5 Qxd5');
 assert.strictEqual(mainItem.totalUserMoves, 6, 'white moves: e4 Nf3 d4 Nxd4 Qxd4 Qe3');
 
 const sBranch = C.createSession({
@@ -57,8 +70,11 @@ const sBranch = C.createSession({
   orientation: 'white', rootPly: 0, lines, rng,
 });
 const varBranch = sBranch.items.find(i => i.path === varl.path);
-assert.strictEqual(varBranch.totalUserMoves, 1, 'branch mode var line: only Nxe5');
-assert.strictEqual(varBranch.startPath.length, 10, 'starts after 5 ply');
+assert.strictEqual(varBranch.totalUserMoves, 1, 'branch mode nested line: only Qxd5 to find');
+assert.strictEqual(varBranch.startPath.length, 14, 'starts at last branch point (after 7 ply)');
+const dxBranch = sBranch.items.find(i => i.path === dxLeaf.path);
+assert.strictEqual(dxBranch.totalUserMoves, 2, 'branch mode sibling line: Nxe5 and e5');
+assert.strictEqual(dxBranch.startPath.length, 10, 'sibling starts at first branch point (after 5 ply)');
 
 // Scoring: first attempt only; view-solution-then-correct recorded as miss by caller.
 assert.strictEqual(C.recordResult(varItem, varItem.userPositions[0], true), true);
@@ -67,17 +83,88 @@ assert.strictEqual(C.recordResult(varItem, 'bogus', true), false, 'unknown posit
 assert.strictEqual(C.recordResult(varItem, varItem.userPositions[1], false), true);
 C.recordResult(varItem, varItem.userPositions[2], true);
 C.recordResult(varItem, varItem.userPositions[3], true);
+C.recordResult(varItem, varItem.userPositions[4], true);
 C.finishItem(varItem);
-assert.strictEqual(varItem.pct, 75);
+assert.strictEqual(varItem.pct, 80);
 C.finishItem(mainItem); // 0%
 const stats = C.overallStats(sFull);
-assert.strictEqual(stats.weighted, 30); // 3 correct / 10 moves
-assert.strictEqual(stats.mean, 37.5); // (75+0)/2
+assert.strictEqual(stats.weighted, 36.4); // 4 correct / 11 moves in started lines
+assert.strictEqual(stats.mean, 40); // (80+0)/2 over completed lines
 assert.strictEqual(stats.completedLines, 2);
 
 const report = C.formatReport(sFull);
-assert.match(report, /30% weighted/);
-assert.ok(report.indexOf('0% (0/6)') < report.indexOf('75% (3/4)'), 'worst first');
+assert.match(report, /36\.4% weighted/);
+assert.ok(report.indexOf('0% (0/6)') < report.indexOf('80% (4/5)'), 'worst first');
+
+/* ---- spaced repetition scheduling ---- */
+assert.strictEqual(C.gradeForPct(95), 'easy');
+assert.strictEqual(C.gradeForPct(90), 'easy');
+assert.strictEqual(C.gradeForPct(89), 'good');
+assert.strictEqual(C.gradeForPct(70), 'good');
+assert.strictEqual(C.gradeForPct(69), 'hard');
+assert.strictEqual(C.gradeForPct(50), 'hard');
+assert.strictEqual(C.gradeForPct(49), 'again');
+
+const t0 = 1700000000000;
+let card = C.newCard(t0);
+card = C.scheduleReview(card, 95, t0); // easy, first rep
+assert.strictEqual(card.reps, 1);
+assert.strictEqual(card.intervalDays, 2);
+assert.strictEqual(card.ease, 2.6);
+assert.strictEqual(card.dueAt, t0 + 2 * C.DAY_MS);
+assert.strictEqual(card.bestPct, 95);
+assert.ok(!C.isDue(card, t0));
+
+card = C.scheduleReview(card, 80, t0 + 2 * C.DAY_MS); // good, second rep -> 3d
+assert.strictEqual(card.intervalDays, 3);
+assert.strictEqual(card.lastPct, 80);
+assert.strictEqual(card.bestPct, 95);
+
+card = C.scheduleReview(card, 75, t0 + 5 * C.DAY_MS); // good, third rep -> round(3*2.6)=8
+assert.strictEqual(card.intervalDays, 8);
+
+card = C.scheduleReview(card, 40, t0 + 13 * C.DAY_MS); // again -> lapse, due now
+assert.strictEqual(card.lapses, 1);
+assert.strictEqual(card.reps, 0);
+assert.strictEqual(card.intervalDays, 0);
+assert.strictEqual(card.ease, 2.4);
+assert.ok(C.isDue(card, t0 + 13 * C.DAY_MS));
+
+card = C.scheduleReview(card, 60, t0 + 13 * C.DAY_MS); // hard after lapse -> 1d, ease 2.25
+assert.strictEqual(card.intervalDays, 1);
+assert.strictEqual(card.ease, 2.25);
+
+// scheduleDecision: perfect lines by default never enter the catalog, and
+// a perfect score graduates a tracked line out of it.
+assert.strictEqual(C.scheduleDecision('never', 100, false), 'skip');
+assert.strictEqual(C.scheduleDecision('never', 100, true), 'graduate');
+assert.strictEqual(C.scheduleDecision('never', 99, false), 'schedule');
+assert.strictEqual(C.scheduleDecision('lapsed', 100, false), 'skip');
+assert.strictEqual(C.scheduleDecision('lapsed', 100, true), 'schedule');
+assert.strictEqual(C.scheduleDecision('always', 100, false), 'schedule');
+assert.strictEqual(C.scheduleDecision(undefined, 100, false), 'skip', 'unknown mode defaults to never');
+
+/* ---- lifetime line statistics ---- */
+let ls = C.recordLineStats(null, 66.7, 6, 4, t0);
+assert.strictEqual(ls.completions, 1);
+assert.strictEqual(ls.correctMoves, 4);
+assert.strictEqual(ls.misses, 2);
+assert.strictEqual(ls.perfects, 0);
+assert.strictEqual(ls.lapses, 0);
+assert.strictEqual(C.accuracyOf(ls), 66.7);
+ls = C.recordLineStats(ls, 100, 6, 6, t0 + C.DAY_MS);
+assert.strictEqual(ls.perfects, 1);
+assert.strictEqual(C.accuracyOf(ls), 83.3); // 10/12 lifetime
+assert.strictEqual(ls.bestPct, 100);
+ls = C.recordLineStats(ls, 0, 2, 0, t0 + 2 * C.DAY_MS);
+assert.strictEqual(ls.lapses, 1);
+assert.strictEqual(ls.misses, 4);
+assert.strictEqual(C.accuracyOf(null), null);
+
+// input card is not mutated
+const before = C.newCard(t0);
+C.scheduleReview(before, 100, t0);
+assert.strictEqual(before.reps, 0);
 
 console.log('core.test.js: all assertions passed');
 console.log('--- sample report ---');

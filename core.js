@@ -37,16 +37,20 @@
    */
   function enumerateLeafLines(root, analysis) {
     const lines = [];
-    (function walk(node, path, nodes, mainlineDepth, stillMainline) {
+    (function walk(node, path, nodes, mainlineDepth, stillMainline, lastDevDepth) {
       const kids = visibleChildrenOf(analysis, node);
       if (!kids.length) {
         if (nodes.length) {
           lines.push({
             path,
             nodes: nodes.slice(),
-            // Depth of the branch point: moves before the line first leaves
-            // the mainline. A pure mainline leaf never diverges -> 0 (root).
+            // Depth of the first branch point: moves before the line first
+            // leaves the chapter mainline. Pure mainline leaf -> 0 (root).
             divergenceDepth: stillMainline ? 0 : mainlineDepth,
+            // Depth of the LAST branch point: moves before the last move
+            // along the line that departs from its parent's first-child
+            // continuation (deepest sub-variation). 0 = never departs.
+            lastDivergenceDepth: lastDevDepth,
           });
         }
         return;
@@ -54,25 +58,33 @@
       const rawMainlineChild = (node.children || [])[0];
       for (const child of kids) {
         const isMain = stillMainline && child === rawMainlineChild;
+        const childLastDev = child === kids[0] ? lastDevDepth : nodes.length;
         walk(
           child,
           path + child.id,
           nodes.concat([{ id: child.id, san: child.san || child.id, uci: child.uci || child.id, ply: child.ply }]),
           isMain ? mainlineDepth + 1 : mainlineDepth,
           isMain,
+          childLastDev,
         );
       }
-    })(root, '', [], 0, true);
+    })(root, '', [], 0, true, 0);
     return lines;
   }
 
   /** Start path (position the user is placed at) for a line.
    *  mode 'full'   -> '' (move 1)
    *  mode 'branch' -> path of the branch point: the position just before
-   *                   the first move where the line leaves the mainline. */
+   *                   the LAST move where the line departs from its
+   *                   parent's first-child continuation (the deepest
+   *                   sub-variation). Shared prefixes before that point
+   *                   are still trained by the sibling line that takes
+   *                   the first-child continuation there. Falls back to
+   *                   the first divergence for lines without the field. */
   function startPathFor(line, mode) {
     if (mode !== 'branch') return '';
-    const depth = Math.min(line.divergenceDepth, line.nodes.length);
+    const rawDepth = line.lastDivergenceDepth !== undefined ? line.lastDivergenceDepth : line.divergenceDepth;
+    const depth = Math.min(rawDepth || 0, line.nodes.length);
     return line.nodes.slice(0, depth).map(n => n.id).join('');
   }
 
@@ -110,22 +122,24 @@
 
   /**
    * Non-spoiling label for a line: the opponent move that defines the
-   * variation (the first move where the line leaves the mainline, when
-   * that move is the opponent's). Lines whose first trained move is the
-   * user's from the open board are "Initial Position"; lines diverging
-   * with a user move are labelled by the preceding (already visible)
-   * move instead of giving the user's move away.
+   * variation — the last move where the line departs from its parent's
+   * first-child continuation (usually also the branch-mode start move).
+   * Lines whose first trained move is the user's from the open board are
+   * "Initial Position"; lines whose defining move is the user's are
+   * labelled by the preceding (already visible) move instead of giving
+   * the user's move away.
    */
   function labelFor(line, mode, orientation, rootPly) {
     const startDepth = startPathFor(line, mode).length / 2;
     const firstSeg = line.nodes[startDepth];
     if (!firstSeg) return 'Initial Position';
-    if (line.divergenceDepth === 0) {
+    const devDepth = line.lastDivergenceDepth !== undefined ? line.lastDivergenceDepth : line.divergenceDepth;
+    if (!devDepth) {
       return moverColor(firstSeg, rootPly) !== orientation ? moveLabel(firstSeg) : 'Initial Position';
     }
-    const divNode = line.nodes[line.divergenceDepth];
+    const divNode = line.nodes[devDepth];
     if (divNode && moverColor(divNode, rootPly) !== orientation) return moveLabel(divNode);
-    const prev = line.nodes[line.divergenceDepth - 1];
+    const prev = line.nodes[devDepth - 1];
     return prev ? `After ${moveLabel(prev)}` : 'Initial Position';
   }
 
@@ -149,6 +163,7 @@
         startPath: startPathFor(line, mode),
         sans: line.nodes.map(n => n.san),
         divergenceDepth: line.divergenceDepth,
+        lastDivergenceDepth: line.lastDivergenceDepth || 0,
         label: labelFor(line, mode, orientation, rootPly),
         totalUserMoves: userPositions.length,
         userPositions,            // position paths where user must move
@@ -204,6 +219,113 @@
     item.pct = itemPct(item);
   }
 
+  /* -------- spaced repetition (SM-2-lite) -------- */
+  const DAY_MS = 86400000;
+
+  function gradeForPct(pct) {
+    if (pct >= 90) return 'easy';
+    if (pct >= 70) return 'good';
+    if (pct >= 50) return 'hard';
+    return 'again';
+  }
+
+  function newCard(now) {
+    return {
+      ease: 2.5, intervalDays: 0, reps: 0, lapses: 0,
+      dueAt: now, lastPct: null, bestPct: null, reviews: 0,
+    };
+  }
+
+  /**
+   * Update a scheduling card after completing a line with score pct (0-100).
+   * Returns a new card object (input not mutated).
+   *  again (<50): lapse — reps reset, ease down, due immediately (pool)
+   *  hard  (50-69): slow growth, ease down a little
+   *  good  (70-89): intervals 1d, 3d, then *ease
+   *  easy  (>=90): faster growth from 2d, ease up
+   */
+  function scheduleReview(card, pct, now) {
+    const c = { ...(card || newCard(now)) };
+    const grade = gradeForPct(pct);
+    c.lastPct = Math.round(pct * 10) / 10;
+    c.bestPct = c.bestPct === null || c.bestPct === undefined ? c.lastPct : Math.max(c.bestPct, c.lastPct);
+    c.reviews = (c.reviews || 0) + 1;
+    if (grade === 'again') {
+      c.lapses = (c.lapses || 0) + 1;
+      c.reps = 0;
+      c.ease = Math.max(1.3, c.ease - 0.2);
+      c.intervalDays = 0;
+      c.dueAt = now; // straight back into the review pool
+    } else if (grade === 'hard') {
+      c.ease = Math.max(1.3, c.ease - 0.15);
+      c.reps = (c.reps || 0) + 1;
+      c.intervalDays = c.reps <= 1 ? 1 : Math.max(1, Math.round(c.intervalDays * 1.2));
+      c.dueAt = now + c.intervalDays * DAY_MS;
+    } else if (grade === 'good') {
+      c.reps = (c.reps || 0) + 1;
+      c.intervalDays = c.reps === 1 ? 1 : c.reps === 2 ? 3 : Math.max(c.intervalDays + 1, Math.round(c.intervalDays * c.ease));
+      c.dueAt = now + c.intervalDays * DAY_MS;
+    } else { // easy
+      c.reps = (c.reps || 0) + 1;
+      c.intervalDays = c.reps === 1 ? 2 : Math.max(c.intervalDays + 1, Math.round(c.intervalDays * c.ease * 1.3));
+      c.ease = Math.min(2.8, c.ease + 0.1);
+      c.dueAt = now + c.intervalDays * DAY_MS;
+    }
+    c.ease = Math.round(c.ease * 100) / 100;
+    return c;
+  }
+
+  function isDue(card, now) {
+    return !!card && typeof card.dueAt === 'number' && card.dueAt <= now;
+  }
+
+  /**
+   * Whether a completed line should enter/stay in the catalog, given the
+   * schedulePerfect setting:
+   *  'never'   (default): 100% lines are never scheduled; a 100% on a line
+   *            already tracked graduates it out of the catalog.
+   *  'lapsed': only lines missed at least once are tracked; after that,
+   *            results (including 100%) schedule normally.
+   *  'always': every completed line is scheduled (original behaviour).
+   * Returns 'schedule' | 'skip' | 'graduate'.
+   */
+  /* -------- lifetime per-line statistics (independent of scheduling) -------- */
+  function newLineStats() {
+    return {
+      completions: 0, totalMoves: 0, correctMoves: 0, misses: 0,
+      perfects: 0, lapses: 0, lastPct: null, bestPct: null, lastAt: 0,
+    };
+  }
+
+  /** Fold one completed line (pct, denominator, correct count) into its
+   *  lifetime stats entry. Returns a new entry (input not mutated). */
+  function recordLineStats(entry, pct, totalMoves, correctMoves, now) {
+    const s = { ...(entry || newLineStats()) };
+    s.completions++;
+    s.totalMoves += totalMoves;
+    s.correctMoves += correctMoves;
+    s.misses += Math.max(0, totalMoves - correctMoves);
+    if (pct >= 100) s.perfects++;
+    if (pct < 50) s.lapses++;
+    s.lastPct = Math.round(pct * 10) / 10;
+    s.bestPct = s.bestPct === null || s.bestPct === undefined ? s.lastPct : Math.max(s.bestPct, s.lastPct);
+    s.lastAt = now;
+    return s;
+  }
+
+  /** Lifetime accuracy % (correct / total user moves), or null if none. */
+  function accuracyOf(s) {
+    if (!s || !s.totalMoves) return null;
+    return Math.round((s.correctMoves / s.totalMoves) * 1000) / 10;
+  }
+
+  function scheduleDecision(mode, pct, hasCard) {
+    if (pct < 100) return 'schedule';
+    if (mode === 'always') return 'schedule';
+    if (mode === 'lapsed') return hasCard ? 'schedule' : 'skip';
+    return hasCard ? 'graduate' : 'skip'; // 'never' and unknown values
+  }
+
   function overallStats(session) {
     const started = session.items.filter(it => it.done || itemAttempted(it) > 0);
     const doneItems = session.items.filter(it => it.done);
@@ -248,7 +370,7 @@
     return prev ? `After ${prev}` : 'Initial Position';
   }
 
-  function formatReport(session) {
+  function formatReport(session, scheduleNotes) {
     const stats = overallStats(session);
     const lines = [];
     lines.push(`Lichess Variation Trainer report`);
@@ -279,6 +401,11 @@
       for (const it of untouched) lines.push(`- ${it.sans.join(' ')}`);
       lines.push('');
     }
+    if (scheduleNotes && scheduleNotes.length) {
+      lines.push('## Spaced repetition — next review');
+      for (const note of scheduleNotes) lines.push(`- ${note}`);
+      lines.push('');
+    }
     return lines.join('\n');
   }
 
@@ -287,6 +414,8 @@
     enumerateLeafLines, startPathFor, userMovePositions,
     fisherYates, createSession, recordResult, moveLabel, labelFor,
     itemCorrect, itemAttempted, itemPct, itemAttemptedPct, finishItem,
+    DAY_MS, gradeForPct, newCard, scheduleReview, isDue, scheduleDecision,
+    newLineStats, recordLineStats, accuracyOf,
     overallStats, lineLabel, formatReport,
   };
 
