@@ -31,10 +31,11 @@
       if (v.mode === 'full' || v.mode === 'branch') settings.mode = v.mode;
       if (['never', 'lapsed', 'always'].includes(v.schedulePerfect)) settings.schedulePerfect = v.schedulePerfect;
       if (v.scope === 'chapter' || v.scope === 'study') settings.scope = v.scope;
-      settings.hidden = !!v.hidden;
+      // NOTE: panel visibility is deliberately NOT synced from settings:
+      // it is per-tab state (sessionStorage), so hiding the panel in one
+      // tab never affects other tabs.
       if (typeof modeSel !== 'undefined' && modeSel) modeSel.value = settings.mode;
       if (typeof scopeSel !== 'undefined' && scopeSel) scopeSel.value = settings.scope;
-      setHidden(settings.hidden, false);
     }
   });
   function storage(op, key, value) {
@@ -54,18 +55,29 @@
     return s && s.scope === 'study' ? studySessionKey(s.studyId) : sessionKey(s.studyId, s.chapterId);
   }
   let settings = { mode: 'full', hidden: false, schedulePerfect: 'never', scope: 'chapter' };
+  // Panel visibility is per-tab (survives reloads of this tab via
+  // sessionStorage, never synced/persisted across tabs).
+  const TAB_HIDDEN_KEY = 'ltrainer.panelHidden';
+  function tabHiddenStored() {
+    try { return window.sessionStorage.getItem(TAB_HIDDEN_KEY) === '1'; } catch (e) { return false; }
+  }
+  function storeTabHidden(h) {
+    try { window.sessionStorage.setItem(TAB_HIDDEN_KEY, h ? '1' : '0'); } catch (e) { /* in-memory only */ }
+  }
   async function loadSettings() {
     try {
       const v = await storage('get', settingsKey);
       if (v) {
         if (v.mode === 'full' || v.mode === 'branch') settings.mode = v.mode;
-        settings.hidden = !!v.hidden;
         if (['never', 'lapsed', 'always'].includes(v.schedulePerfect)) settings.schedulePerfect = v.schedulePerfect;
         if (v.scope === 'chapter' || v.scope === 'study') settings.scope = v.scope;
       }
     } catch (e) { /* keep defaults */ }
   }
-  function saveSettings() { storage('set', settingsKey, settings).catch(() => {}); }
+  function saveSettings() {
+    const { hidden, ...rest } = settings; // hidden is per-tab; never persist/sync it
+    storage('set', settingsKey, rest).catch(() => {});
+  }
 
   /* ---------------- spaced-repetition catalog ---------------- */
   const catalogKey = 'ltrainer.catalog';
@@ -371,6 +383,7 @@
       }).catch(e => console.warn('[LTrainer] scheduleLine failed', e));
       if (isLastLine) {
         finishSession('finished');
+        showReport(); // auto-advance to the report on completion
       } else {
         awaitingAdvance = true;
         relabelPlayAgain();
@@ -436,6 +449,15 @@
     return C.enumerateLeafLines(analysis.tree.root, analysis);
   }
 
+  // All non-computer lines regardless of gamebook stamps. Fallback for
+  // SAN matching when stamped enumeration misses lines (stamps not yet
+  // applied on the live tree — e.g. owner's chapter not yet in play
+  // mode — stamped enumeration then sees only the server-stamped
+  // mainline and every variation looks deleted).
+  function collectAllLines() {
+    return C.enumerateLeafLines(analysis.tree.root, analysis, true);
+  }
+
   // Lines for fingerprinting/change-detection only: exclude computer lines,
   // whose visibility in Lichess depends on the current node and would make
   // the signature churn as you move.
@@ -474,9 +496,20 @@
     const findLine = it => byPath.get(it.path) ||
       bySans.get((it.sans || []).join(' ')) ||
       byPrefix.get(`${it.path.length}|${it.path.slice(0, -4)}`) || null;
+    // Fallback: stamped enumeration may be incomplete (stamps not yet
+    // applied); check the full tree before declaring lines gone.
+    let bySansAll = null;
+    const findLineAny = it => {
+      const hit = findLine(it);
+      if (hit) return hit;
+      try {
+        if (!bySansAll) bySansAll = new Map(collectAllLines().map(l => [l.nodes.map(n => n.san).join(' '), l]));
+        return bySansAll.get((it.sans || []).join(' ')) || null;
+      } catch (e) { return null; }
+    };
 
     if (currentItem) {
-      const curLine = findLine(currentItem);
+      const curLine = findLineAny(currentItem);
       const sansNow = curLine ? curLine.nodes.map(n => n.san).join(' ') : null;
       if (!curLine || sansNow !== (currentItem.sans || []).join(' ')) {
         finishSession('ended');
@@ -497,7 +530,7 @@
       // Items from other chapters of a whole-study session are unaffected
       // by this chapter's edit; leave them as-is.
       if ((it.chapterId || session.chapterId) !== curChapId) { kept.push(it); continue; }
-      const line = findLine(it);
+      const line = findLineAny(it);
       if (!line) { dropped++; continue; }
       if (!it.done) {
         it.path = line.path;
@@ -643,6 +676,31 @@
         it.userPositions = C.userMovePositions(line, session.mode, it.orientation || session.orientation, liveRootPly);
         it.totalUserMoves = it.userPositions.length;
       }
+    }
+    if (dropped.length) {
+      // Stamped enumeration may be incomplete (gamebook stamps not yet
+      // applied on this tree): retry the misses against all non-computer
+      // lines before declaring them gone.
+      try {
+        const bySansAll = new Map(collectAllLines().map(l => [l.nodes.map(n => n.san).join(' '), l]));
+        for (let i = dropped.length - 1; i >= 0; i--) {
+          const it = dropped[i];
+          const line = bySansAll.get((it.sans || []).join(' '));
+          if (!line) continue;
+          dropped.splice(i, 1);
+          matched++;
+          it.path = line.path;
+          it.startPath = C.startPathFor(line, session.mode);
+          it.nodes = line.nodes;
+          it.lastDivergenceDepth = line.lastDivergenceDepth || 0;
+          it.label = C.labelFor(line, session.mode, it.orientation || session.orientation, liveRootPly);
+          if (!Object.keys(it.results || {}).length) {
+            it.userPositions = C.userMovePositions(line, session.mode, it.orientation || session.orientation, liveRootPly);
+            it.totalUserMoves = it.userPositions.length;
+          }
+        }
+        if (matched) console.warn('[LTrainer] resolve fallback matched unstamped lines on chapter', chapterId, 'matched', matched);
+      } catch (e) { /* keep drops as-is */ }
     }
     if (dropped.length) {
       const dropSet = new Set(dropped);
@@ -1009,8 +1067,12 @@
       currentIndex: 0,
       status: 'active',
     };
-    loadedForChapter = `${studyId}/${startInfo.chapterId}`;
+    loadedForChapter = `${studyId}/${scope === 'chapter' && onlyByChapter ? targets[0].id : startInfo.chapterId}`;
     remappedKey = loadedForChapter;
+    // Collection may have switched chapters programmatically; sync the
+    // poll's last-seen chapter so it doesn't read that switch as the
+    // user navigating away and discard this session (see poll()).
+    lastChapterKey = `${studyId}/${studyInfo(analysis).chapterId}`;
     saveSession();
     refreshLiveTreeSig();
     await startLine(0);
@@ -1045,6 +1107,7 @@
       byPrefix.set(k, byPrefix.has(k) ? null : l);
     }
     let changed = false;
+    let bySansAll = null;
     const kept = [];
     const curChapId = studyInfo(analysis).chapterId;
     for (const it of sess.items) {
@@ -1054,6 +1117,14 @@
       const sk = (it.sans || []).join(' ');
       let line = byPath.get(it.path) || (sk ? bySans.get(sk) : null) ||
         byPrefix.get(`${it.path.length}|${it.path.slice(0, -4)}`) || null;
+      if (!line && sk) {
+        // Stamped enumeration may be incomplete (stamps not yet applied):
+        // retry against all non-computer lines before dropping the item.
+        try {
+          if (!bySansAll) bySansAll = new Map(collectAllLines().map(l => [l.nodes.map(n => n.san).join(' '), l]));
+          line = bySansAll.get(sk) || null;
+        } catch (e) { /* fall through to drop */ }
+      }
       if (!line) { changed = true; continue; } // line changed/deleted since save: drop it
       const newStart = C.startPathFor(line, sess.mode);
       const newLabel = C.labelFor(line, sess.mode, sess.orientation, rootPly);
@@ -1198,7 +1269,7 @@
       .hint { font-size:11px; color:#9a958f; margin-top:6px; }
     </style>
     <div class="panel" id="panel">
-      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 7</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
+      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 11</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
       <div class="body" id="mainBody">
         <div class="row">
           <label for="modeSel">Start lines:</label>
@@ -1325,7 +1396,7 @@
     settings.hidden = !!h;
     host.style.display = h ? 'none' : '';
     chip.style.display = h ? '' : 'none';
-    if (save !== false) saveSettings();
+    if (save !== false) storeTabHidden(!!h); // per-tab only; never synced
     if (!h) positionPanel();
   }
   function togglePanel() { setHidden(!settings.hidden); }
@@ -1628,7 +1699,12 @@
     if (key !== lastChapterKey) {
       lastChapterKey = key;
       const liveStudy = session && session.scope === 'study' && session.status === 'active';
-      if (liveStudy) {
+      // A switch we initiated ourselves (collection visiting chapters,
+      // startLine advancing into another chapter) must not be mistaken
+      // for the user navigating away — otherwise the poll would null the
+      // brand-new session mid-start (cross-chapter retrain sessions).
+      const programmatic = !!expectingChapterId && info.chapterId === expectingChapterId;
+      if (liveStudy || programmatic) {
         // Programmatic switch (or manual excursion) during a whole-study
         // session: keep the session; remap retry below handles this chapter.
         remappedKey = null;
@@ -1691,7 +1767,7 @@
     await loadCatalog();
     modeSel.value = settings.mode;
     scopeSel.value = settings.scope || 'chapter';
-    setHidden(!!settings.hidden);
+    setHidden(tabHiddenStored());
     setInterval(poll, 600);
     poll();
   })();
@@ -1702,5 +1778,28 @@
     startNewSession, resumeSession, showReport,
     getCatalog: () => catalog, dueEntriesForScope, getStats: () => lineStats,
     getLiveTreeSig: () => liveTreeSig, treeSignatureNow: () => { try { return treeSignature(liveLines()); } catch (e) { return 'ERR ' + e; } },
+    // Console diagnostic: __LTrainer.diagnose() — reports gamebook/stamp
+    // state and stamped-vs-all live line SANs for the current chapter.
+    diagnose: () => {
+      const a = analysis;
+      const out = { hasAnalysis: !!a };
+      try {
+        const info = studyInfo(a);
+        out.chapterId = info.chapterId;
+        out.gpPresent = !!gpNowSafe();
+        const ch = a.study && a.study.data && a.study.data.chapter;
+        out.dataChapter = ch ? { id: ch.id, gamebook: ch.gamebook } : null;
+        out.gamebookOverride = a.study && a.study.vm ? a.study.vm.gamebookOverride : '(n/a)';
+        out.canSetGamebookOverride = a.study ? typeof a.study.setGamebookOverride : '(no study)';
+        let tot = 0, stamped = 0;
+        (function walk(n) { tot++; if (n.gamebook != null) stamped++; (n.children || []).forEach(walk); })(a.tree.root);
+        out.stamps = stamped + '/' + tot;
+        out.stampedLines = collectLines().map(l => l.nodes.map(n => n.san).join(' '));
+        out.allLines = collectAllLines().map(l => l.nodes.map(n => n.san).join(' '));
+        out.sessionItems = session ? session.items.length : null;
+        out.sessionStatus = session ? session.status : null;
+      } catch (e) { out.error = String(e); }
+      return out;
+    },
   };
 })();

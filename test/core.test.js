@@ -204,7 +204,7 @@ const pgnText = [
   '[Orientation "white"]',
   '[ChapterMode "gamebook"]',
   '',
-  '1. e4 e5 2. Nf3 Nc6 3. d4 (3... d5 4. Nxe5 dxe4 {a comment (with parens)} 5. e5) exd4 4. Nxd4 Nxd4 5. Qxd4 *',
+  '1. e4 e5 2. Nf3 Nc6 3. d4 exd4 (3... d5 4. Nxe5 dxe4 {a comment (with parens)} 5. e5) 4. Nxd4 Nxd4 5. Qxd4 *',
   '',
   '[Event "Tactics: mate"]',
   '[ChapterName "mate in 2"]',
@@ -242,6 +242,29 @@ const fenSub = C.createSession({
 });
 assert.strictEqual(fenSub.items.length, 2, 'FEN chapter: both leaves trainable for black');
 assert.ok(fenSub.items.every(i => i.totalUserMoves >= 1), 'FEN chapter user moves counted');
+
+/* Lichess writes a variation AFTER the move it replaces: (4...Be7) is an
+ * alternative to 4...Ngf6, not a continuation after it. (Regression: the
+ * Philidor chapter lost 19/20 lines to this misparse.) */
+const phil = C.parseStudyPgn('[ChapterURL "https://lichess.org/study/S/C"]\n\n2... d6 3. d4 exd4 (3... Nd7 4. Bc4 Ngf6 (4... Be7 5. dxe5 dxe5 6. Qd5) 5. dxe5) 4. Nxd4 *');
+assert.deepStrictEqual(
+  C.enumerateLeafLines(phil[0].root, null).map(l => l.nodes.map(n => n.san).join(' ')).sort(),
+  [
+    'd6 d4 Nd7 Bc4 Be7 dxe5 dxe5 Qd5',
+    'd6 d4 Nd7 Bc4 Ngf6 dxe5',
+    'd6 d4 exd4 Nxd4',
+  ].sort(),
+  'variation attaches as alternative to preceding move (Lichess placement)');
+
+/* ---- enumeration fallback when gamebook stamps are missing ---- */
+(function unstampD5(n) {
+  if (n.san === 'd5') { n.gamebook = undefined; }
+  (n.children || []).forEach(c => { if (n.san === 'd5') c.gamebook = undefined; unstampD5(c); });
+})(games[0].root);
+assert.strictEqual(C.enumerateLeafLines(games[0].root, null).length, 1,
+  'stamped enumeration sees only mainline when variation is unstamped');
+assert.strictEqual(C.enumerateLeafLines(games[0].root, null, true).length, 2,
+  'allChildren enumeration still finds the unstamped variation');
 
 console.log('core.test.js: all assertions passed');
 console.log('--- sample report ---');

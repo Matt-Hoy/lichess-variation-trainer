@@ -10,12 +10,17 @@
     return !!node && node.gamebook !== undefined && node.gamebook !== null;
   }
 
-  /** Children Lichess shows in the move list (excludes computer lines). */
-  function visibleChildrenOf(analysis, node) {
+  /** Children Lichess shows in the move list (excludes computer lines).
+   *  With allChildren, skip the permanence (gamebook-stamp) filter: used
+   *  as a fallback when matching known SAN sequences onto a live tree
+   *  whose stamps have not been applied yet (e.g. owner's chapter not
+   *  yet put in play mode), where stamped enumeration sees only the
+   *  server-stamped mainline. */
+  function visibleChildrenOf(analysis, node, allChildren) {
     if (analysis && typeof analysis.visibleChildren === 'function') {
-      return analysis.visibleChildren(node).filter(isPermanent);
+      return analysis.visibleChildren(node).filter(n => allChildren ? !n.comp : isPermanent(n));
     }
-    return (node.children || []).filter(n => isPermanent(n) && !n.comp);
+    return (node.children || []).filter(n => allChildren ? !n.comp : (isPermanent(n) && !n.comp));
   }
 
   function plyColor(ply) {
@@ -35,10 +40,10 @@
    * 0 for a pure mainline leaf. The branch point of a line is the
    * position after `divergenceDepth` moves.
    */
-  function enumerateLeafLines(root, analysis) {
+  function enumerateLeafLines(root, analysis, allChildren) {
     const lines = [];
     (function walk(node, path, nodes, mainlineDepth, stillMainline, lastDevDepth) {
-      const kids = visibleChildrenOf(analysis, node);
+      const kids = visibleChildrenOf(analysis, node, allChildren);
       if (!kids.length) {
         if (nodes.length) {
           lines.push({
@@ -532,21 +537,35 @@
       }
       let counter = 0;
       const nextId = () => IDCH[counter % 62] + IDCH[Math.floor(counter++ / 62) % 62];
+      const parentOf = new Map();
       let p = 0;
       // Recursive descent: a sequence's moves chain from `startNode`.
+      // Lichess writes a variation AFTER the move it replaces, so a
+      // parenthesized sequence is an alternative to the last move of the
+      // enclosing sequence: it starts from that move's parent, as a
+      // sibling subtree. (Attaching it after the last move instead would
+      // splice the replaced move into every variation line.)
       // The first move inside a variation appends (it's an alternative);
       // mainline-continuation moves insert at children[0] so the parsed
       // tree keeps Lichess's mainline-first child order.
       const parseSeq = (startNode, isVariation) => {
         let cur = startNode;
         let first = true;
+        let lastMove = null;
         while (p < tokens.length) {
           const tok = tokens[p];
           if (tok === ')') { p++; return; }
-          if (tok === '(') { p++; parseSeq(cur, true); first = false; continue; }
+          if (tok === '(') {
+            p++;
+            const base = lastMove ? parentOf.get(lastMove) : cur;
+            parseSeq(base, true);
+            continue;
+          }
           const node = { id: nextId(), san: tok, ply: cur.ply + 1, uci: '', children: [], gamebook: {} };
           if (first && isVariation) cur.children.push(node);
           else cur.children.unshift(node);
+          parentOf.set(node, cur);
+          lastMove = node;
           cur = node;
           first = false;
           p++;

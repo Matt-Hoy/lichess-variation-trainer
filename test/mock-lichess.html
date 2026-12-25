@@ -6,6 +6,7 @@
 /* ---- storage bridge mock (stands in for content.js) ---- */
 const store = {};
 window.confirm = () => true; // auto-accept extension confirm dialogs in test
+try { sessionStorage.removeItem('ltrainer.panelHidden'); } catch (e) { /* fresh tab state per run */ }
 /* Whole-study PGN export stub (one request for all chapters). The movetext
  * mirrors the mock trees below; CHAP3 is a normal-mode chapter. */
 const MOCK_PGN = [
@@ -15,7 +16,7 @@ const MOCK_PGN = [
   '[Orientation "white"]',
   '[ChapterMode "gamebook"]',
   '',
-  '1. e4 e5 2. Nf3 Nc6 3. d4 (3... d5 4. Nxe5) exd4 4. Nxd4 Nxd4 5. Qxd4 c5 6. Qe3 *',
+  '1. e4 e5 2. Nf3 Nc6 3. d4 exd4 (3... d5 4. Nxe5) 4. Nxd4 Nxd4 5. Qxd4 c5 6. Qe3 *',
   '',
   '[Event "S: Tactics 1"]',
   '[ChapterName "Tactics 1"]',
@@ -23,7 +24,7 @@ const MOCK_PGN = [
   '[Orientation "white"]',
   '[ChapterMode "gamebook"]',
   '',
-  '1. d4 d5 (2. Nf3) 2. c4 *',
+  '1. d4 d5 2. c4 (2. Nf3) *',
   '',
   '[Event "S: Normal chapter"]',
   '[ChapterName "Normal chapter"]',
@@ -391,12 +392,15 @@ async function main() {
   const scopeSel = hostEl.shadowRoot.querySelector('#scopeSel');
   scopeSel.value = 'study';
   scopeSel.dispatchEvent(new Event('change'));
+  walkNodes(d5, nd => { delete nd.gamebook; }); // simulate stamps not yet applied to the variation
   const tStart = Date.now();
   await window.__LTrainer.startNewSession();
+  stampAll(root); // restore immediately (resolution already happened)
   const collectMs = Date.now() - tStart;
   const wst = window.__LTrainer.getSession();
   ok(wst && wst.scope === 'study' && wst.items.some(i => i.chapterId === 'CHAP2'), 'whole-study session includes second chapter lines (owner gamebook chapter forced into play mode)');
   ok(wst.items.some(i => i.chapterId === 'CHAP'), 'whole-study session includes first chapter lines');
+  ok(wst.items.length === 4, 'unstamped variation survived resolution via fallback (items=' + wst.items.length + ')');
   ok(!wst.items.some(i => i.chapterId === 'CHAP3'), 'non-lesson chapter contributes no lines and does not hang collection');
   ok(collectMs < 3000, 'PGN collection finishes without visiting chapters (took ' + collectMs + 'ms)');
   const curIt = wst.items[wst.currentIndex];
@@ -441,6 +445,7 @@ async function main() {
   ok(cs && cs.scope === 'chapter' && cs.items.length === 1, 'single-line chapter session created');
   await playToEnd(cs.items[0]);
   ok(cs.status === 'finished', 'chapter-scope session finishes immediately on last line');
+  ok(hostEl.shadowRoot.querySelector('#panel').classList.contains('reviewing'), 'report auto-opens on completion (chapter scope)');
   ok(endBtn.textContent.trim() === 'Play again' && endBtn.dataset.icon === '\ue078', 'native Play again (not Next line) at chapter-session end');
   ok(document.querySelector('.gamebook .feedback.end button.next').style.display === '', 'Next chapter visible at chapter-session end');
   // Whole-study scope: same immediate finish, but "Next chapter" never appears.
@@ -477,6 +482,18 @@ async function main() {
   A.userJump = origJump;
   ok(jumps.length === 1, 'native Next line click jumps exactly once, no root reset (got ' + JSON.stringify(jumps) + ')');
   ok(fs.items[fs.currentIndex] !== fItem && !fs.items[fs.currentIndex].done, 'advanced to the other line');
+  // Panel visibility is per-tab: stored only in sessionStorage, and a
+  // settings change originating elsewhere must not show/hide this tab.
+  hostEl.shadowRoot.querySelector('#hideBtn').click();
+  await sleep(60);
+  ok(hostEl.style.display === 'none' && sessionStorage.getItem('ltrainer.panelHidden') === '1', 'panel hide is tab-local (sessionStorage)');
+  window.postMessage({ ns: 'lichess-variation-trainer', kind: 'settings-changed', value: { mode: 'full', scope: 'chapter', schedulePerfect: 'never', hidden: false } }, '*');
+  await sleep(60);
+  ok(hostEl.style.display === 'none', 'settings change from elsewhere does not unhide this tab panel');
+  document.getElementById('ltrainer-chip').click();
+  await sleep(60);
+  ok(hostEl.style.display === '' && sessionStorage.getItem('ltrainer.panelHidden') === '0', 'chip reopens panel in this tab');
+  ok(!('hidden' in (store['ltrainer.settings'] || {})), 'hidden is never persisted to synced settings');
   out.push('RESULT item sans=' + item.sans.join(' ') + ' pct=' + item.pct);
   document.getElementById('result').textContent = out.join('\n');
 }
