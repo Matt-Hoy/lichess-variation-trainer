@@ -1487,7 +1487,7 @@
       .hint { font-size:11px; color:#9a958f; margin-top:6px; }
     </style>
     <div class="panel" id="panel">
-      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 27</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
+      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 29</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
       <div class="body" id="mainBody">
         <div class="row">
           <label for="modeSel">Start lines:</label>

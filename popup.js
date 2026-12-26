@@ -57,7 +57,10 @@ async function loadDue() {
   }
   const studies = new Set(due.map(e => e.studyId));
   let html = `<div class="dueHead">⏰ ${due.length} line${due.length === 1 ? '' : 's'} due</div>`;
-  html += `<button id="reviewAll">▶ Review all due${studies.size > 1 ? ' in this study' : ''}</button>`;
+  // The shortcut only earns its place when everything due is in ONE study
+  // (it spans that study's chapters). With multiple studies involved the
+  // per-chapter rows below already cover it — sessions are per-study.
+  if (studies.size === 1) html += '<button id="reviewAll">▶ Review all due</button>';
   html += '<ol class="lines">';
   for (const entries of groups.values()) {
     const first = entries[0];
@@ -66,9 +69,12 @@ async function loadDue() {
   }
   html += '</ol>';
   box.innerHTML = html;
-  document.getElementById('reviewAll').addEventListener('click', () => {
-    openChapter(due[0].studyId, due[0].chapterId, { kind: 'dueAll', studyId: due[0].studyId });
-  });
+  const reviewAllBtn = document.getElementById('reviewAll');
+  if (reviewAllBtn) {
+    reviewAllBtn.addEventListener('click', () => {
+      openChapter(due[0].studyId, due[0].chapterId, { kind: 'dueAll', studyId: due[0].studyId });
+    });
+  }
   box.querySelectorAll('li.dueRow').forEach(li => {
     li.addEventListener('click', () => {
       openChapter(li.dataset.study, li.dataset.chapter,
