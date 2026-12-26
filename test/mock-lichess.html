@@ -116,6 +116,9 @@ const gp2 = {
   isMyMove() { return A.node.ply % 2 === 0; },
 };
 let curChapId = 'CHAP';
+let dataChapId = 'CHAP'; // chapter whose DATA/tree is loaded (lags curChapId when dataLag)
+let dataLag = false;     // simulate a dropped/throttled reload: data+tree follow only on xhrReload
+let dropReload = false;  // xhrReload is a no-op (data never arrives)
 const previews = new Map([
   ['CHAP', { id: 'CHAP', name: '1. Scotch Game', orientation: 'white' }],
   ['CHAP2', { id: 'CHAP2', name: 'Tactics 1', orientation: 'white' }],
@@ -127,19 +130,30 @@ const gps = { CHAP: gp, CHAP2: gp2, CHAP3: undefined };
 
 const A = {
   study: {
-    data: { id: 'STUDY', get chapter() { return { id: curChapId, gamebook: curChapId !== 'CHAP3' }; } },
+    data: { id: 'STUDY', get chapter() { return { id: dataChapId, gamebook: dataChapId !== 'CHAP3' }; } },
     chapters: { list: { all: () => [...previews.values()], get: id => previews.get(id) } },
     currentChapter: () => previews.get(curChapId),
     setChapter: async id => {
       if (!previews.has(id)) return false;
       curChapId = id;
-      A.tree = trees[id];
-      A.path = '';
-      A.node = trees[id].root;
+      if (!dataLag) {
+        dataChapId = id;
+        A.tree = trees[id];
+        A.path = '';
+        A.node = trees[id].root;
+      }
       // CHAP3's reload promise never settles (Lichess throttles reloads;
       // a queued call can lag indefinitely) — the trainer must not block on it.
       if (id === 'CHAP3') return new Promise(() => {});
       return true;
+    },
+    xhrReload: () => {
+      if (dropReload) return Promise.resolve();
+      dataChapId = curChapId;
+      A.tree = trees[curChapId];
+      A.path = '';
+      A.node = trees[curChapId].root;
+      return Promise.resolve();
     },
     setGamebookOverride: o => {
       if (o === 'play' && curChapId === 'CHAP2') { chap2Playing = true; stampAll(root2); }
@@ -150,7 +164,7 @@ const A = {
   node: root, path: '',
   visibleChildren: node => (node.children || []).filter(k => !k.comp),
   chessground: { shapes: null, setShapes(s) { this.shapes = s; } },
-  gamebookPlay: () => (curChapId === 'CHAP2' && !chap2Playing) ? undefined : gps[curChapId],
+  gamebookPlay: () => (dataChapId === 'CHAP2' && !chap2Playing) ? undefined : gps[dataChapId],
   // Mimic Lichess: onJump/makeState only when path changed; showGround (chessground config) always runs at jump end.
   userJump(p) { const changed = p !== this.path; this.path = p; this.node = this.tree.nodeAtPath(p); const g = this.gamebookPlay(); if (changed && g) g.makeState(); this.showGround(); },
   showGround() { const g = this.gamebookPlay(); this._movable = g && g.state && g.state.feedback; },
@@ -183,6 +197,18 @@ store['ltrainer.catalog'] = {
     dueAt: Date.now() - 1000, lastPct: 80, bestPct: 80, reviews: 1,
   },
 };
+/* Seed lifetime stats for the mainline with misses but NO catalog card:
+ * boot should backfill a card (ease discounted per lapse, due now). */
+store['ltrainer.stats'] = {
+  ['STUDY/CHAP/' + MAIN_PATH]: {
+    studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game', path: MAIN_PATH,
+    label: 'Initial Position',
+    sans: 'e4 e5 Nf3 Nc6 d4 exd4 Nxd4 Nxd4 Qxd4 c5 Qe3'.split(' '),
+    sansKey: 'e4 e5 Nf3 Nc6 d4 exd4 Nxd4 Nxd4 Qxd4 c5 Qe3',
+    completions: 3, totalMoves: 18, correctMoves: 10, misses: 8, perfects: 0, lapses: 2,
+    lastPct: 33.3, bestPct: 66.7, lastAt: Date.now() - 86400000,
+  },
+};
 store['ltrainer.session.STUDY.CHAP'] = {
   version: 1, studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game',
   mode: 'full', orientation: 'white', startedAt: Date.now(),
@@ -213,7 +239,10 @@ async function main() {
   const resumeBtn = hostEl.shadowRoot.querySelector('#btnResume');
   ok(resumeBtn, 'stale saved session offers Resume button');
   const reviewBtn = hostEl.shadowRoot.querySelector('#btnReview');
-  ok(reviewBtn && /Review 1 due/.test(reviewBtn.textContent), 'due review button shown for seeded catalog entry');
+  ok(reviewBtn && /Review 2 due/.test(reviewBtn.textContent), 'due review button shows seeded + backfilled due lines');
+  const backfilled = Object.values(window.__LTrainer.getCatalog()).find(e => e.path === MAIN_PATH);
+  ok(backfilled && backfilled.lapses === 2 && Math.abs(backfilled.ease - 2.1) < 1e-6 && backfilled.dueAt <= Date.now(),
+    'missed line with no card rebuilt from lifetime stats (ease 2.1, due now)');
   ok(listText().includes('Initial Position'), 'backfilled label: Initial Position | list=' + listText().replace(/\s+/g, ' ').slice(0, 90));
   ok(listText().includes('3...d5'), 'backfilled label: 3...d5');
   ok(!listText().includes('After Nxd4'), 'no fallback After-label remains');
@@ -278,7 +307,7 @@ async function main() {
   ok(catEntry && catEntry.lastPct === expectedPct && catEntry.reps === 1, 'completed line scheduled in catalog (lastPct=' + (catEntry && catEntry.lastPct) + ')');
   ok(catEntry.intervalDays === 1 && catEntry.dueAt > Date.now(), 'hard grade (66.7%) schedules +1d, ease=' + catEntry.ease);
   const stEntry = Object.values(window.__LTrainer.getStats()).find(e => e.path === item.path);
-  ok(stEntry && stEntry.completions === 1 && stEntry.correctMoves === 4 && stEntry.misses === 2, 'lifetime stats recorded (4/6 correct, 2 misses)');
+  ok(stEntry && stEntry.completions === 4 && stEntry.correctMoves === 14 && stEntry.misses === 10, 'lifetime stats accumulate onto seeded record (seeded 3 + this completion: 14/24 correct, 10 misses)');
   ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('scheduled for review'), 'completion status confirms verified scheduling');
   const endBtn = document.querySelector('.gamebook .feedback.end button.retry');
   endBtn.addEventListener('click', () => A.userJump('')); // native Play Again handler (root jump)
@@ -446,6 +475,7 @@ async function main() {
   await playToEnd(cs.items[0]);
   ok(cs.status === 'finished', 'chapter-scope session finishes immediately on last line');
   ok(hostEl.shadowRoot.querySelector('#panel').classList.contains('reviewing'), 'report auto-opens on completion (chapter scope)');
+  ok(!hostEl.shadowRoot.querySelector('#btnResume'), 'no Resume button for a completed session');
   ok(endBtn.textContent.trim() === 'Play again' && endBtn.dataset.icon === '\ue078', 'native Play again (not Next line) at chapter-session end');
   ok(document.querySelector('.gamebook .feedback.end button.next').style.display === '', 'Next chapter visible at chapter-session end');
   // Whole-study scope: same immediate finish, but "Next chapter" never appears.
@@ -487,7 +517,7 @@ async function main() {
   hostEl.shadowRoot.querySelector('#hideBtn').click();
   await sleep(60);
   ok(hostEl.style.display === 'none' && sessionStorage.getItem('ltrainer.panelHidden') === '1', 'panel hide is tab-local (sessionStorage)');
-  window.postMessage({ ns: 'lichess-variation-trainer', kind: 'settings-changed', value: { mode: 'full', scope: 'chapter', schedulePerfect: 'never', hidden: false } }, '*');
+  window.postMessage({ ns: 'lichess-variation-trainer', kind: 'settings-changed', value: { mode: 'full', scope: 'chapter', hidden: false } }, '*');
   await sleep(60);
   ok(hostEl.style.display === 'none', 'settings change from elsewhere does not unhide this tab panel');
   document.getElementById('ltrainer-chip').click();
@@ -508,6 +538,163 @@ async function main() {
   await sleep(600);
   ok(A.path === 'e2e7NgNbd2d7' && A.gamebookPlay().state.feedback === 'play', 'accepted opponent move auto-played after correction');
   ok(Object.keys(vItem.results).length === 0, 'stale opponent move did not affect score');
+  // Popup homework handoff: a pending single-line request (as written by
+  // the toolbar popup) is consumed on this chapter and auto-starts it.
+  hostEl.shadowRoot.querySelector('#btnEnd').click();
+  await sleep(200);
+  store['ltrainer.pending'] = { kind: 'single', studyId: 'STUDY', chapterId: 'CHAP', sansKey: 'e4 e5 Nf3 Nc6 d4 d5 Nxe5', at: Date.now() };
+  await sleep(1800); // poll ticks + session start
+  const ps = window.__LTrainer.getSession();
+  ok(ps && ps.scope === 'chapter' && ps.items.length === 1 && ps.items[0].sans.join(' ') === 'e4 e5 Nf3 Nc6 d4 d5 Nxe5',
+    'popup pending single-line request auto-started that line');
+  ok(!store['ltrainer.pending'], 'pending request consumed (removed)');
+  // Chapter-due handoff (popup chapter row): starts that chapter's due set.
+  hostEl.shadowRoot.querySelector('#btnEnd').click();
+  await sleep(200);
+  const catNow = window.__LTrainer.getCatalog();
+  for (const e of Object.values(catNow)) e.dueAt = Date.now() + 86400000;
+  const mainEntry = Object.values(catNow).find(e => e.path === MAIN_PATH);
+  mainEntry.dueAt = Date.now() - 1000;
+  store['ltrainer.pending'] = { kind: 'due', studyId: 'STUDY', chapterId: 'CHAP', at: Date.now() };
+  await sleep(2200);
+  const ds = window.__LTrainer.getSession();
+  ok(ds && ds.items.length === 1 && ds.items[0].sans.join(' ') === 'e4 e5 Nf3 Nc6 d4 exd4 Nxd4 Nxd4 Qxd4 c5 Qe3',
+    'popup pending chapter-due request auto-started that chapter due set');
+  ok(!store['ltrainer.pending'], 'chapter-due pending request consumed');
+  // Stalled chapter switch: data/tree lag behind setChapter (dropped
+  // reload) — switchChapter must re-issue xhrReload and still land the line.
+  dataLag = true;
+  await window.__LTrainer.startNewSession([{ chapterId: 'CHAP2', path: 'd2d7c2' }]);
+  dataLag = false;
+  await sleep(600);
+  const ls2 = window.__LTrainer.getSession();
+  ok(ls2 && ls2.items.length === 1 && ls2.items[0].sans.join(' ') === 'd4 d5 c4' &&
+     A.tree.root === root2 && A.study.currentChapter().id === 'CHAP2',
+    'lagging chapter switch recovers via xhrReload and starts the line');
+  // Total switch failure (data never arrives even after reload re-issue):
+  // the session must survive with a retryable status, not be ended.
+  scopeSel.value = 'study';
+  scopeSel.dispatchEvent(new Event('change'));
+  await window.__LTrainer.startNewSession();
+  await sleep(500);
+  const ws = window.__LTrainer.getSession();
+  const otherChap = A.study.currentChapter().id === 'CHAP' ? 'CHAP2' : 'CHAP';
+  const otherIdxF = ws.items.findIndex(i => i.chapterId === otherChap);
+  ok(ws && ws.scope === 'study' && otherIdxF >= 0, 'whole-study session ready for switch-failure check');
+  dataLag = true; dropReload = true;
+  hostEl.shadowRoot.querySelector(`#list li[data-idx="${otherIdxF}"]`).click();
+  // Wait for the failure status (the poll's excursion retry overwrites it
+  // with "Jumped to line…" ~600ms later, so sample frequently).
+  let triesF = 0;
+  while (triesF++ < 90 && !hostEl.shadowRoot.querySelector('#status').textContent.includes('Could not switch chapter')) {
+    await sleep(200);
+  }
+  ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('Could not switch chapter'), 'failed switch reports retryable status');
+  ok(ws.items.length === 4 && ws.status === 'active', 'session preserved after failed chapter switch');
+  dataLag = false; dropReload = false;
+  // Cross-chapter due entry: counting follows settings scope (current
+  // chapter), and a due request for another chapter auto-widens to study
+  // scope instead of failing with "No due lines found".
+  await A.study.setChapter('CHAP');
+  await sleep(900);
+  scopeSel.value = 'chapter';
+  scopeSel.dispatchEvent(new Event('change'));
+  const catRef = window.__LTrainer.getCatalog();
+  catRef['STUDY/CHAP2/dueX'] = {
+    studyId: 'STUDY', chapterId: 'CHAP2', chapterName: 'Tactics 1', path: 'd2d7c2', label: '2.c4',
+    sans: ['d4', 'd5', 'c4'], sansKey: 'd4 d5 c4', ease: 2.5, intervalDays: 1, reps: 1, lapses: 0,
+    dueAt: Date.now() - 1000, lastPct: 80, bestPct: 80, reviews: 1,
+  };
+  const dueNow = window.__LTrainer.dueEntriesForScope();
+  ok(!dueNow.some(e => e.path === 'd2d7c2'), 'due count under chapter scope excludes other chapter dues');
+  await window.__LTrainer.startNewSession({ dueEntries: [catRef['STUDY/CHAP2/dueX']] });
+  await sleep(600);
+  const ns2 = window.__LTrainer.getSession();
+  ok(ns2 && ns2.items.length === 1 && ns2.items[0].chapterId === 'CHAP2' && ns2.items[0].sans.join(' ') === 'd4 d5 c4',
+    'cross-chapter due entry auto-starts via widened study scope');
+  // Legacy due entry without SAN keys: refreshed against the live tree
+  // (exact path) so PGN matching finds it instead of "No due lines found".
+  await A.study.setChapter('CHAP');
+  await sleep(900);
+  scopeSel.value = 'chapter';
+  scopeSel.dispatchEvent(new Event('change'));
+  await window.__LTrainer.startNewSession({ dueEntries: [{
+    studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game', path: MAIN_PATH, label: 'Initial Position',
+    ease: 2.5, intervalDays: 0, reps: 0, lapses: 0, dueAt: Date.now() - 1000, lastPct: 50, bestPct: 50, reviews: 1,
+  }] });
+  await sleep(600);
+  const rs = window.__LTrainer.getSession();
+  ok(rs && rs.items.length === 1 && rs.items[0].sans.join(' ') === 'e4 e5 Nf3 Nc6 d4 exd4 Nxd4 Nxd4 Qxd4 c5 Qe3',
+    'sans-less due entry refreshed from live tree and matched');
+  // Legacy due entry for a VARIATION line with no SAN keys, while the
+  // variation subtree is UNSTAMPED (stamps not yet applied): refresh must
+  // use the unstamped enumeration to find it.
+  walkNodes(d5, nd => { delete nd.gamebook; });
+  await window.__LTrainer.startNewSession({ dueEntries: [{
+    studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game', path: VAR_PATH, label: '3...d5',
+    ease: 2.5, intervalDays: 0, reps: 0, lapses: 0, dueAt: Date.now() - 1000, lastPct: 50, bestPct: 50, reviews: 1,
+  }] });
+  stampAll(root);
+  await sleep(600);
+  const us = window.__LTrainer.getSession();
+  ok(us && us.items.length === 1 && us.items[0].sans.join(' ') === 'e4 e5 Nf3 Nc6 d4 d5 Nxe5',
+    'unstamped variation due entry refreshed via all-lines enumeration');
+  // Drifted path + stale label: unique path-prefix match is the last resort.
+  await window.__LTrainer.startNewSession({ dueEntries: [{
+    studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game', path: VAR_DRIFT, label: 'Bogus label',
+    ease: 2.5, intervalDays: 0, reps: 0, lapses: 0, dueAt: Date.now() - 1000, lastPct: 50, bestPct: 50, reviews: 1,
+  }] });
+  await sleep(600);
+  const ps2 = window.__LTrainer.getSession();
+  ok(ps2 && ps2.items.length === 1 && ps2.items[0].sans.join(' ') === 'e4 e5 Nf3 Nc6 d4 d5 Nxe5',
+    'drifted due entry matched by unique path prefix');
+  // Due entry recorded BEFORE the line was extended in the chapter: its
+  // SAN sequence is a strict prefix of the current leaf.
+  await window.__LTrainer.startNewSession({ dueEntries: [{
+    studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game', path: 'e2e7NgNbd2d7', label: '3...d5',
+    sans: ['e4', 'e5', 'Nf3', 'Nc6', 'd4', 'd5'], sansKey: 'e4 e5 Nf3 Nc6 d4 d5',
+    ease: 2.5, intervalDays: 0, reps: 0, lapses: 0, dueAt: Date.now() - 1000, lastPct: 50, bestPct: 50, reviews: 1,
+  }] });
+  await sleep(600);
+  const ts2 = window.__LTrainer.getSession();
+  ok(ts2 && ts2.items.length === 1 && ts2.items[0].sans.join(' ') === 'e4 e5 Nf3 Nc6 d4 d5 Nxe5',
+    'extended-line due entry matched by unique SAN prefix');
+  // Completion merges a truncated legacy entry (recorded before this line
+  // was extended) instead of duplicating it and leaving it due forever.
+  const storeCat = store['ltrainer.catalog'];
+  for (const k of Object.keys(storeCat)) {
+    const e = storeCat[k];
+    if (e && (e.sansKey || '').startsWith('e4 e5 Nf3 Nc6 d4 d5')) delete storeCat[k];
+  }
+  storeCat['STUDY/CHAP/e2e7NgNbd2d7'] = {
+    studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game', path: 'e2e7NgNbd2d7', label: '3...d5',
+    sans: ['e4', 'e5', 'Nf3', 'Nc6', 'd4', 'd5'], sansKey: 'e4 e5 Nf3 Nc6 d4 d5',
+    ease: 1.8, intervalDays: 0, reps: 0, lapses: 1, dueAt: Date.now() - 1000, lastPct: 40, bestPct: 40, reviews: 2,
+  };
+  await window.__LTrainer.startNewSession([{ chapterId: 'CHAP', path: VAR_PATH }]);
+  await sleep(400);
+  const ms = window.__LTrainer.getSession();
+  await playToEnd(ms.items[0]);
+  await sleep(600); // scheduleLine async write
+  const catAfter = window.__LTrainer.getCatalog();
+  ok(!catAfter['STUDY/CHAP/e2e7NgNbd2d7'] &&
+     Object.values(catAfter).filter(e => (e.sansKey || '').startsWith('e4 e5 Nf3 Nc6 d4 d5')).length === 1,
+    'truncated legacy entry merged on completion (no stale duplicate)');
+  // Stale truncated duplicate NEXT TO the current exact-key entry (the
+  // Bc5 shape): completing the line must clean the duplicate up too.
+  store['ltrainer.catalog']['STUDY/CHAP/qqqq'] = {
+    studyId: 'STUDY', chapterId: 'CHAP', chapterName: '1. Scotch Game', path: 'qqqq', label: '3...d5',
+    sans: ['e4', 'e5', 'Nf3', 'Nc6', 'd4', 'd5'], sansKey: 'e4 e5 Nf3 Nc6 d4 d5',
+    ease: 1.8, intervalDays: 0, reps: 0, lapses: 1, dueAt: Date.now() - 1000, lastPct: 40, bestPct: 40, reviews: 2,
+  };
+  await window.__LTrainer.startNewSession([{ chapterId: 'CHAP', path: VAR_PATH }]);
+  await sleep(400);
+  const ms2 = window.__LTrainer.getSession();
+  await playToEnd(ms2.items[0]);
+  await sleep(600);
+  const catAfter2 = window.__LTrainer.getCatalog();
+  ok(Object.values(catAfter2).filter(e => (e.sansKey || '').startsWith('e4 e5 Nf3 Nc6 d4 d5')).length === 1,
+    'schedule cleanup removes stale duplicate beside exact-key entry');
   out.push('RESULT item sans=' + item.sans.join(' ') + ' pct=' + item.pct);
   document.getElementById('result').textContent = out.join('\n');
 }

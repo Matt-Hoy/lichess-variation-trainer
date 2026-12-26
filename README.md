@@ -39,13 +39,20 @@ on Firefox restart).
   new shuffled session containing only the lines below 100%.
 - Sessions persist in `browser.storage.local` per chapter — reload the page
   and use **Resume saved** to continue.
-- **Spaced repetition:** completed lines enter a persistent catalog
-  (SM-2-lite scheduling by score: ≥90% grows fast, <50% lapses straight back
-  into the pool). By default, 100% lines are **not** scheduled — only lines
-  you miss enter the catalog, and a later 100% graduates the line out of it
-  (configurable in settings: never / only-after-a-miss / always). When lines
-  are due, the panel offers **⏰ Review N due**. The full catalog (all
-  chapters, due dates, reps/lapses) is listed in the extension settings page.
+- **Spaced repetition:** every completed line enters a persistent catalog
+  and is never removed — SM-2-lite scheduling by score (≥90% grows fast,
+  <50% lapses straight back into the pool), intervals capped at 90 days
+  with fuzz and day-granular due dates (everything due today is due from
+  midnight). Extra practice ahead of schedule never pushes a line's next
+  review later than its already-scheduled date (nearest date wins; an
+  on-time pass always schedules afresh into the future). A first-time
+  100% starts gently at ~7 days. After a lapse, a
+  line must pass cleanly twice before its intervals can grow long again
+  (success-after-struggle is capped, not celebrated), and each lapse
+  permanently lowers its ease. Lines with lifetime misses but no card are
+  rebuilt into the pool automatically. When lines are due, the panel
+  offers **⏰ Review N due**. The full catalog (all chapters, due dates,
+  reps/lapses) is listed in the extension settings page.
 - **Lifetime statistics:** every completed line (including perfect ones)
   accumulates lifetime accuracy, misses, perfects, and lapses. The settings
   page summarizes these per chapter and ranks weakest / strongest /

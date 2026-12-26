@@ -29,7 +29,6 @@
     if (d.kind === 'settings-changed') {
       const v = d.value || {};
       if (v.mode === 'full' || v.mode === 'branch') settings.mode = v.mode;
-      if (['never', 'lapsed', 'always'].includes(v.schedulePerfect)) settings.schedulePerfect = v.schedulePerfect;
       if (v.scope === 'chapter' || v.scope === 'study') settings.scope = v.scope;
       // NOTE: panel visibility is deliberately NOT synced from settings:
       // it is per-tab state (sessionStorage), so hiding the panel in one
@@ -49,12 +48,13 @@
     });
   }
   const settingsKey = 'ltrainer.settings';
+  const pendingKey = 'ltrainer.pending'; // one-shot homework request from the toolbar popup
   const sessionKey = (studyId, chapterId) => `ltrainer.session.${studyId}.${chapterId}`;
   const studySessionKey = studyId => `ltrainer.session.${studyId}.study`;
   function storageKeyForSession(s) {
     return s && s.scope === 'study' ? studySessionKey(s.studyId) : sessionKey(s.studyId, s.chapterId);
   }
-  let settings = { mode: 'full', hidden: false, schedulePerfect: 'never', scope: 'chapter' };
+  let settings = { mode: 'full', hidden: false, scope: 'chapter' };
   // Panel visibility is per-tab (survives reloads of this tab via
   // sessionStorage, never synced/persisted across tabs).
   const TAB_HIDDEN_KEY = 'ltrainer.panelHidden';
@@ -69,7 +69,6 @@
       const v = await storage('get', settingsKey);
       if (v) {
         if (v.mode === 'full' || v.mode === 'branch') settings.mode = v.mode;
-        if (['never', 'lapsed', 'always'].includes(v.schedulePerfect)) settings.schedulePerfect = v.schedulePerfect;
         if (v.scope === 'chapter' || v.scope === 'study') settings.scope = v.scope;
       }
     } catch (e) { /* keep defaults */ }
@@ -93,15 +92,90 @@
       const sv = await storage('get', statsKey);
       if (sv && typeof sv === 'object') lineStats = sv;
     } catch (e) { /* start empty */ }
+    // Day-granular due dates: floor existing timestamps to local midnight
+    // so everything due "today" becomes due from the start of the day.
+    let catalogDirty = false;
+    for (const e of Object.values(catalog)) {
+      if (e && typeof e.dueAt === 'number') {
+        const f = C.startOfDayMs(e.dueAt);
+        if (f !== e.dueAt) { e.dueAt = f; catalogDirty = true; }
+      }
+    }
+    // Backfill: lines with lifetime misses but no card (e.g. graduated
+    // out of the old catalog by a 100%) re-enter the pool — ease
+    // discounted per past lapse, reps reset so the relearning cap
+    // applies until the line is proven again.
+    try {
+      const now = Date.now();
+      let added = 0;
+      for (const e of Object.values(lineStats)) {
+        if (!e || !(e.misses > 0) || !e.studyId || !e.chapterId || !e.path) continue;
+        const k = catalogKeyFor(e.studyId, e.chapterId, e.path);
+        if (catalog[k]) continue;
+        if (Object.values(catalog).some(x => C.entriesMatch(e, x))) continue;
+        catalog[k] = {
+          ...C.newCard(now),
+          dueAt: C.startOfDayMs(now),
+          ease: Math.max(1.3, Math.round((2.5 - 0.2 * (e.lapses || 0)) * 100) / 100),
+          lapses: e.lapses || 0,
+          reviews: e.completions || 0,
+          lastPct: e.lastPct, bestPct: e.bestPct,
+          studyId: e.studyId, chapterId: e.chapterId, chapterName: e.chapterName,
+          path: e.path, label: e.label, sans: e.sans,
+          sansKey: e.sansKey || (e.sans ? e.sans.join(' ') : undefined),
+        };
+        added++;
+      }
+      // Dedupe stale duplicates: entries whose SAN key is a prefix of
+      // another entry's (same line recorded before/after a chapter edit)
+      // are one line recorded twice — e.g. a truncated legacy card left
+      // due forever next to the current entry. Keep the longer-key
+      // entry (tie: higher score, then the later key in iteration order
+      // loses via the score comparison below).
+      const dedupe = (obj, scoreOf) => {
+        const ks = Object.keys(obj);
+        let droppedAny = false;
+        for (let i = 0; i < ks.length; i++) {
+          const a = obj[ks[i]];
+          if (!a) continue;
+          const ka = a.sansKey || (a.sans ? a.sans.join(' ') : null);
+          if (!ka) continue;
+          for (let j = i + 1; j < ks.length; j++) {
+            const b = obj[ks[j]];
+            if (!b || a.studyId !== b.studyId || a.chapterId !== b.chapterId) continue;
+            const kb = b.sansKey || (b.sans ? b.sans.join(' ') : null);
+            if (!kb) continue;
+            if (!(ka === kb || ka.startsWith(kb + ' ') || kb.startsWith(ka + ' '))) continue;
+            let dropKey;
+            if (ka.length !== kb.length) dropKey = ka.length < kb.length ? ks[i] : ks[j];
+            else if (scoreOf(a) !== scoreOf(b)) dropKey = scoreOf(a) < scoreOf(b) ? ks[i] : ks[j];
+            else dropKey = ks[i];
+            delete obj[dropKey];
+            droppedAny = true;
+            if (dropKey === ks[i]) break;
+          }
+        }
+        return droppedAny;
+      };
+      if (dedupe(catalog, e => (e.reviews || 0) * 1e13 + (e.dueAt || 0))) catalogDirty = true;
+      let statsDirty = false;
+      try { statsDirty = dedupe(lineStats, e => (e.completions || 0) * 1e13 + (e.lastAt || 0)); } catch (e) { /* ignore */ }
+      if (added || catalogDirty) {
+        if (added) console.warn('[LTrainer] backfilled catalog cards from stats:', added);
+        await storage('set', catalogKey, catalog).catch(() => {});
+      }
+      if (statsDirty) await storage('set', statsKey, lineStats).catch(() => {});
+    } catch (e) { console.warn('[LTrainer] catalog backfill failed', e); }
   }
   function catalogKeyFor(studyId, chapterId, path) { return `${studyId}/${chapterId}/${path}`; }
 
   /**
-   * Record a completed line: lifetime stats always; scheduling per the
-   * schedulePerfect decision. Reads the freshest catalog/stats from storage
-   * before writing — with whole-object writes from a stale in-memory cache,
-   * another tab's later write could resurrect graduated lines (observed
-   * in practice). Fire-and-forget from the finish path.
+   * Record a completed line: lifetime stats and a scheduling card,
+   * always (cards are never deleted; intervals cap at 90d). Reads the
+   * freshest catalog/stats from storage before writing — with
+   * whole-object writes from a stale in-memory cache, another tab's
+   * later write could clobber entries (observed in practice).
+   * Fire-and-forget from the finish path.
    */
   async function scheduleLine(item) {
     if (!session || !item.done) return;
@@ -116,17 +190,20 @@
     // Resolve storage keys leniently. Lichess tree node IDs (hence item.path)
     // are NOT stable across page loads for the final segment(s) — observed
     // in practice — so an exact key/path lookup can miss an existing entry
-    // and read as "no card", silently skipping graduation forever. Match by
+    // and read as "no card", silently resetting its history forever. Match by
     // SAN sequence first (stable), then by label + path prefix for entries
     // created before sans was stored. Found entries are re-keyed to today.
     const sansKey = (item.sans || []).join(' ');
-    const matchesEntry = e => e && e.studyId === session.studyId && e.chapterId === (item.chapterId || session.chapterId) && (
-      e.path === item.path ||
-      (e.sansKey && e.sansKey === sansKey) ||
-      (e.sans && e.sans.join(' ') === sansKey) ||
-      (e.label === C.lineLabel(item) && e.path && e.path.length === item.path.length &&
-        e.path.slice(0, -4) === item.path.slice(0, -4))
-    );
+    const matchesEntry = e => {
+      if (!e || e.studyId !== session.studyId || e.chapterId !== (item.chapterId || session.chapterId)) return false;
+      const entrySk = e.sansKey || (e.sans ? e.sans.join(' ') : null);
+      return e.path === item.path ||
+        // Prefix either way: entry recorded before this line was extended
+        // (or shortened) in the chapter still refers to the same line.
+        (!!entrySk && (entrySk === sansKey || entrySk.startsWith(sansKey + ' ') || sansKey.startsWith(entrySk + ' '))) ||
+        (e.label === C.lineLabel(item) && e.path && e.path.length === item.path.length &&
+          e.path.slice(0, -4) === item.path.slice(0, -4));
+    };
     const resolveKey = obj => {
       if (obj[key]) return key;
       return Object.keys(obj).find(k => matchesEntry(obj[k])) || key;
@@ -142,51 +219,50 @@
     };
     if (stKey !== key) delete stats[stKey];
     stats[key] = recordedStats;
-    const decision = C.scheduleDecision(settings.schedulePerfect, item.pct, !!cat[catKey]);
-    if (decision === 'graduate') {
-      delete cat[catKey];
-    } else if (decision === 'schedule') {
-      const prev = cat[catKey];
-      if (catKey !== key) delete cat[catKey];
-      cat[key] = {
-        ...C.scheduleReview(prev || C.newCard(now), item.pct, now),
-        studyId: session.studyId, chapterId: item.chapterId || session.chapterId,
-        chapterName: item.chapterName || session.chapterName, path: item.path, label: C.lineLabel(item),
-        sans: item.sans, sansKey,
-      };
-    }
+    const prev = cat[catKey];
+    if (catKey !== key) delete cat[catKey];
+    cat[key] = {
+      ...C.scheduleReview(prev || C.newCard(now), item.pct, now),
+      studyId: session.studyId, chapterId: item.chapterId || session.chapterId,
+      chapterName: item.chapterName || session.chapterName, path: item.path, label: C.lineLabel(item),
+      sans: item.sans, sansKey,
+    };
+    // Drop any other entries referring to this same line (stale
+    // truncated/drifted duplicates): they would otherwise stay due
+    // forever next to the merged entry written above.
+    for (const k of Object.keys(cat)) if (k !== key && matchesEntry(cat[k])) delete cat[k];
+    for (const k of Object.keys(stats)) if (k !== key && matchesEntry(stats[k])) delete stats[k];
     try { await storage('set', statsKey, stats); } catch (e) { console.warn('[LTrainer] stats write failed', e); }
-    if (decision !== 'skip') {
-      try { await storage('set', catalogKey, cat); } catch (e) { console.warn('[LTrainer] catalog write failed', e); }
-    }
+    try { await storage('set', catalogKey, cat); } catch (e) { console.warn('[LTrainer] catalog write failed', e); }
     catalog = cat;
     lineStats = stats;
     // Read back to prove the write landed in the storage settings reads.
-    let verified = decision === 'skip';
+    let verified = false;
     try {
       const check = await storage('get', catalogKey);
       const present = !!(check && Object.values(check).some(matchesEntry));
-      verified = decision === 'graduate' ? !present : decision === 'schedule' ? present : true;
-      if (!verified) console.warn('[LTrainer] catalog verification failed', { decision, catKey, present });
+      verified = present;
+      if (!verified) console.warn('[LTrainer] catalog verification failed', { catKey, present });
     } catch (e) { console.warn('[LTrainer] catalog verify read failed', e); }
-    return { decision, verified };
+    return { verified };
   }
 
-  /** Raw catalog entries due now, scoped by settings/session scope (whole
-   *  study or just one chapter). Path resolution against each chapter's
-   *  current tree happens at session-creation time in startNewSession. */
+  /** Raw catalog entries due now, scoped by the settings scope (whole
+   *  study or just the current chapter). Path resolution against each
+   *  chapter's current tree happens at session-creation time in
+   *  startNewSession. */
   function dueEntriesForScope() {
-    let sid, cid = null;
-    const scope = session ? (session.scope || 'chapter') : settings.scope;
-    if (session) {
-      sid = session.studyId;
-      if (scope !== 'study') cid = session.chapterId;
-    } else if (analysis) {
-      const info = studyInfo(analysis);
-      sid = info.studyId;
-      if (scope !== 'study') cid = info.chapterId;
-    }
+    // Scope follows SETTINGS (what a new Review session would use), not
+    // the loaded session's scope — otherwise the due count/button can
+    // promise lines (in other chapters) that a chapter-scoped Review
+    // session then cannot reach ("No due lines found").
+    let sid = null, cid = null;
+    if (session) sid = session.studyId;
+    else if (analysis) sid = studyInfo(analysis).studyId;
     if (!sid) return [];
+    if ((settings.scope || 'chapter') !== 'study') {
+      cid = analysis ? studyInfo(analysis).chapterId : (session && session.chapterId);
+    }
     const now = Date.now();
     const out = [];
     for (const e of Object.values(catalog)) {
@@ -381,17 +457,9 @@
         // Suppress if the user has already moved on to another line;
         // when finishing, currentItem is null and the status belongs here.
         if (currentItem !== doneItem && currentItem !== null) return;
-        if (res.decision === 'graduate') {
-          setStatus(res.verified
-            ? `${doneItem.pct}% — graduated from the review pool ✓`
-            : `⚠ ${doneItem.pct}%, but the catalog still lists this line — see console (filter LTrainer)`);
-        } else if (res.decision === 'schedule') {
-          setStatus(res.verified
-            ? `Scored ${doneItem.pct}% — scheduled for review ✓`
-            : `⚠ Scored ${doneItem.pct}%, but the catalog write could not be verified — see console (filter LTrainer)`);
-        } else if (res.decision === 'skip') {
-          setStatus(`${doneItem.pct}% — perfect lines aren't scheduled ✓`);
-        }
+        setStatus(res.verified
+          ? `Scored ${doneItem.pct}% — scheduled for review ✓`
+          : `⚠ Scored ${doneItem.pct}%, but the catalog write could not be verified — see console (filter LTrainer)`);
       }).catch(e => console.warn('[LTrainer] scheduleLine failed', e));
       if (isLastLine) {
         finishSession('finished');
@@ -612,32 +680,55 @@
    *  appear); callers just collect zero lines from it and move on. */
   async function switchChapter(targetId) {
     if (!analysis || !analysis.study) return false;
-    if (studyInfo(analysis).chapterId === targetId) {
+    const study = analysis.study;
+    const vmMatches = studyInfo(analysis).chapterId === targetId;
+    // vm.chapterId flips immediately on setChapter, long before the
+    // chapter data/tree lands. Trust the fast path only once the target
+    // chapter's data is actually loaded (or no data field exists);
+    // otherwise fall through to the wait loop below (which re-issues
+    // xhrReload if the data never arrives). Without this, startLine
+    // would resolve items against the PREVIOUS chapter's tree and drop
+    // them all.
+    const dataLanded = !(study.data && study.data.chapter) || !!loadedChapterData(targetId);
+    if (vmMatches && dataLanded) {
       ensureGamebookPlay(targetId);
       return true;
     }
-    const study = analysis.study;
     expectingChapterId = targetId;
-    let p = null;
-    try {
-      if (typeof study.setChapter === 'function') p = study.setChapter(targetId);
-      else if (study.chapterSelect && typeof study.chapterSelect.set === 'function') p = study.chapterSelect.set(targetId);
-      else { expectingChapterId = null; return false; }
-    } catch (e) { console.warn('[LTrainer] setChapter failed', e); }
-    if (p && typeof p.then === 'function') {
-      await Promise.race([p.catch(() => {}), sleepMs(3500)]);
+    if (!vmMatches) {
+      let p = null;
+      try {
+        if (typeof study.setChapter === 'function') p = study.setChapter(targetId);
+        else if (study.chapterSelect && typeof study.chapterSelect.set === 'function') p = study.chapterSelect.set(targetId);
+        else { expectingChapterId = null; return false; }
+      } catch (e) { console.warn('[LTrainer] setChapter failed', e); }
+      if (p && typeof p.then === 'function') {
+        await Promise.race([p.catch(() => {}), sleepMs(3500)]);
+      }
     }
     const t0 = Date.now();
     let forcedAt = 0;
+    let reloadedAt = 0;
     while (Date.now() - t0 < 8000) {
       if (studyInfo(analysis).chapterId === targetId) {
         let n = 0;
         try { n = collectLines().length; } catch (e) { /* not ready */ }
         const g = gpNowSafe();
-        if (n && g) { expectingChapterId = null; return true; }
         const ch = loadedChapterData(targetId);
-        if (ch) {
+        const hasDataField = !!(study.data && study.data.chapter);
+        if (hasDataField && !ch) {
+          // vm.chapterId flips immediately on setChapter, but the loaded
+          // data/tree/controller may still be the PREVIOUS chapter's —
+          // lines+gp from them must not count as success. Lichess's
+          // reload is throttled (only the last queued call survives), so
+          // ours may have been dropped: re-ask once after 2s.
+          if (!reloadedAt && Date.now() - t0 > 2000) {
+            reloadedAt = Date.now();
+            try { if (typeof study.xhrReload === 'function') study.xhrReload(); } catch (e) { /* best-effort */ }
+          }
+        } else if (ch) {
           // Chapter data has landed.
+          if (n && g) { expectingChapterId = null; return true; }
           if (ch.gamebook === false) { expectingChapterId = null; return true; }
           if (ch.gamebook && !g) {
             ensureGamebookPlay(targetId);
@@ -646,7 +737,7 @@
           } else if (ch.gamebook && g && !n && forcedAt && Date.now() - forcedAt > 2000) {
             expectingChapterId = null; return true; // loaded & playing, but no lines
           }
-        } else if (!study.data || !study.data.chapter) {
+        } else {
           // Older Lichess/mock without chapter data: lines+gp is all we get.
           if (n && g) { expectingChapterId = null; return true; }
         }
@@ -654,6 +745,12 @@
       await sleepMs(120);
     }
     expectingChapterId = null;
+    // Deadline reached. If Lichess exposes chapter data, only report
+    // success when the TARGET chapter's data actually landed; otherwise
+    // startLine would proceed against the previous chapter's tree and
+    // resolution would drop every item, ending the session. Returning
+    // false keeps the session intact with a retryable status message.
+    if (study.data && study.data.chapter) return !!loadedChapterData(targetId);
     return studyInfo(analysis).chapterId === targetId;
   }
 
@@ -671,6 +768,11 @@
     if (!session || !analysis || !analysis.tree) return { dropped };
     const items = session.items.filter(it => (it.chapterId || session.chapterId) === chapterId);
     if (!items.length) return { dropped };
+    // Never resolve against a tree that isn't this chapter's loaded data
+    // yet (vm id flips long before data lands): matching would drop
+    // every item. Leave them; a later visit resolves once loaded.
+    if (analysis.study && analysis.study.data && analysis.study.data.chapter &&
+        !loadedChapterData(chapterId)) return { dropped };
     let lines;
     try { lines = collectLines(); } catch (e) { return { dropped }; }
     const liveRootPly = analysis.tree.root.ply;
@@ -738,7 +840,13 @@
     const prevChapter = currentItem ? (currentItem.chapterId || session.chapterId) : null;
     if (targetChapter && analysis) {
       const curInfo = studyInfo(analysis);
-      if (curInfo.chapterId !== targetChapter) {
+      // Switch (or wait for data) when the vm chapter differs OR when the
+      // vm id already flipped but the target chapter's data/tree hasn't
+      // landed yet — resolving against the previous chapter's tree would
+      // drop this chapter's items as "not found".
+      const dataPending = !!(analysis.study && analysis.study.data && analysis.study.data.chapter &&
+        !loadedChapterData(targetChapter));
+      if (curInfo.chapterId !== targetChapter || dataPending) {
         setStatus(`Switching to chapter ${item.chapterName || ''}…`);
         const ok = await switchChapter(targetChapter);
         if (!ok) { setStatus('Could not switch chapter — try clicking the line again.'); return; }
@@ -886,14 +994,91 @@
       if (sk && bySans.has(sk)) p = bySans.get(sk);
       else if (byPath.has(e.path)) p = e.path;
       else {
-        const cand = lines.find(l => e.path && l.path.length === e.path.length &&
+        let cand = lines.find(l => e.path && l.path.length === e.path.length &&
           l.path.slice(0, -4) === e.path.slice(0, -4) &&
-          C.labelFor(l, settings.mode, orientation, rootPly) === e.label);
+          (C.labelFor(l, 'full', orientation, rootPly) === e.label ||
+           C.labelFor(l, 'branch', orientation, rootPly) === e.label));
+        if (!cand && e.path) {
+          const cands = lines.filter(l => l.path.length === e.path.length &&
+            l.path.slice(0, -4) === e.path.slice(0, -4));
+          if (cands.length === 1) cand = cands[0];
+        }
+        if (!cand && sk) cand = findLineBySansPrefix(lines, sk);
         if (cand) p = cand.path;
       }
       if (p) out.push(p);
     }
     return out;
+  }
+
+  /**
+   * Find the unique line whose SAN sequence equals `sk`, extends it
+   * (the recorded line was later extended in the chapter), or is
+   * extended by it (the chapter line was later shortened). Returns null
+   * when nothing matches or the match is ambiguous. This handles due
+   * entries recorded before the chapter was edited.
+   */
+  function findLineBySansPrefix(lines, sk) {
+    if (!sk) return null;
+    let hit = null;
+    for (const l of lines) {
+      const ls = l.nodes.map(n => n.san).join(' ');
+      if (ls === sk || ls.startsWith(sk + ' ') || sk.startsWith(ls + ' ')) {
+        if (hit) return null; // ambiguous
+        hit = l;
+      }
+    }
+    return hit;
+  }
+
+  /**
+   * Refresh due entries' SAN keys against the CURRENT chapter's live tree
+   * (exact path, then label+path-prefix under either start mode). Entries
+   * recorded before SAN keys were stored — or with drifted path ids —
+   * would otherwise never match PGN lines by SAN sequence and the due
+   * session would come up empty ("No due lines found") despite the
+   * panel counting them due. Best-effort: unresolvable entries pass
+   * through unchanged.
+   */
+  function refreshDueSansKeys(entries) {
+    try {
+      if (!analysis || !analysis.tree || !analysis.study) return entries;
+      const info = studyInfo(analysis);
+      if (!entries.some(e => e.chapterId === info.chapterId)) return entries;
+      // Use the UNSTAMPED enumeration: in analyse mode (owner's own
+      // chapter not yet in play mode) stamped enumeration sees only the
+      // mainline, so variation lines would be invisible to matching.
+      const lines = collectAllLines();
+      if (!lines.length) return entries;
+      const bySans = new Map(lines.map(l => [l.nodes.map(n => n.san).join(' '), l]));
+      const byPath = new Map(lines.map(l => [l.path, l]));
+      const rootPly = analysis.tree.root.ply;
+      return entries.map(e => {
+        if (e.chapterId !== info.chapterId) return e;
+        const sk = e.sansKey || (e.sans ? e.sans.join(' ') : null);
+        let line = (sk && bySans.get(sk)) || byPath.get(e.path) || null;
+        if (!line && e.path) {
+          line = lines.find(l => l.path.length === e.path.length &&
+            l.path.slice(0, -4) === e.path.slice(0, -4) &&
+            (C.labelFor(l, 'full', info.orientation, rootPly) === e.label ||
+             C.labelFor(l, 'branch', info.orientation, rootPly) === e.label)) || null;
+        }
+        if (!line && e.path) {
+          // Last resort: unique path-prefix match (ids drift only in the
+          // final segment(s), and recorded labels may predate current
+          // labeling logic). Require exactly one candidate.
+          const cands = lines.filter(l => l.path.length === e.path.length &&
+            l.path.slice(0, -4) === e.path.slice(0, -4));
+          if (cands.length === 1) line = cands[0];
+        }
+        if (!line && sk) line = findLineBySansPrefix(lines, sk);
+        if (!line) return e;
+        const sans = line.nodes.map(n => n.san);
+        return { ...e, sans, sansKey: sans.join(' ') };
+      });
+    } catch (err) {
+      return entries;
+    }
   }
 
   /**
@@ -933,9 +1118,14 @@
       const chapterName = preview.name || g.chapterName || info0.chapterName;
       let onlyPaths;
       if (dueEntries) {
-        const dueSans = new Set(dueEntries.filter(e => e.chapterId === preview.id)
-          .map(e => e.sansKey || (e.sans || []).join(' ')));
-        onlyPaths = lines.filter(l => dueSans.has(l.nodes.map(n => n.san).join(' '))).map(l => l.path);
+        const onlySet = new Set();
+        for (const e of dueEntries) {
+          if (e.chapterId !== preview.id) continue;
+          const sk = e.sansKey || (e.sans ? e.sans.join(' ') : null);
+          const line = findLineBySansPrefix(lines, sk);
+          if (line) onlySet.add(line.path);
+        }
+        onlyPaths = [...onlySet];
         if (!onlyPaths.length) continue;
       }
       const sub = C.createSession({
@@ -1029,6 +1219,13 @@
       forcedScope = 'chapter';
     } else if (arg && Array.isArray(arg.dueEntries)) {
       dueEntries = arg.dueEntries;
+      if (arg.forceScope === 'study' || arg.forceScope === 'chapter') forcedScope = arg.forceScope;
+      else {
+        // Widen to whole-study when the dues live outside the current
+        // chapter (or span chapters) so they are actually reachable.
+        const chapSet = new Set(dueEntries.map(e => e.chapterId));
+        if (chapSet.size > 1 || (chapSet.size === 1 && !chapSet.has(startInfo.chapterId))) forcedScope = 'study';
+      }
     }
     const scope = forcedScope || settings.scope || 'chapter';
     const study = analysis.study;
@@ -1052,6 +1249,7 @@
     // collector.
     let built = null;
     if (!onlyByChapter) {
+      if (dueEntries) dueEntries = refreshDueSansKeys(dueEntries);
       setStatus('Fetching study lines…');
       built = await collectFromPgn(targets, dueEntries);
     }
@@ -1109,6 +1307,10 @@
    */
   function backfillLabels(sess) {
     if (!sess || !analysis || !analysis.tree || !Array.isArray(sess.items)) return;
+    // Never remap against a tree whose chapter data hasn't landed yet
+    // (vm chapter id flips first): items would all look deleted.
+    if (analysis.study && analysis.study.data && analysis.study.data.chapter &&
+        !loadedChapterData(studyInfo(analysis).chapterId)) return;
     let lines;
     try { lines = collectLines(); } catch (e) { return; }
     // Empty enumeration = chapter tree not loaded yet (first poll can race
@@ -1285,7 +1487,7 @@
       .hint { font-size:11px; color:#9a958f; margin-top:6px; }
     </style>
     <div class="panel" id="panel">
-      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 12</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
+      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 27</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
       <div class="body" id="mainBody">
         <div class="row">
           <label for="modeSel">Start lines:</label>
@@ -1552,11 +1754,13 @@
     // A saved session with status 'active' is NOT live after a page reload
     // (currentItem is null) — it must offer Resume, not the live controls.
     const resumable = !!(session && session.items.some(i => !i.done));
-    const hasSaved = !!(session && session.items.some(i => i.done || C.itemAttempted(i) > 0));
     let html = '';
     if (!live) {
       html += '<button id="btnStart">▶ Start shuffled session</button>';
-      if (resumable || hasSaved) html += '<button id="btnResume" class="secondary">Resume saved</button>';
+      // Only offer Resume when unfinished lines remain; a completed
+      // session gets the Report button (below) instead of a Resume
+      // button that could only bounce to the report.
+      if (resumable) html += '<button id="btnResume" class="secondary">Resume saved</button>';
       if (dueEntries.length) html += `<button id="btnReview" class="secondary">⏰ Review ${dueEntries.length} due</button>`;
     } else {
       html += '<button id="btnNext" class="secondary">Next line ⟶</button>';
@@ -1603,7 +1807,7 @@
     const st = C.overallStats(session);
     let txt = `<b>${st.completedLines}/${st.totalLines}</b> lines done · weighted <b>${st.weighted}%</b> · mean <b>${st.mean}%</b>`;
     const due = dueEntriesForScope().length;
-    if (due && !(session.status === 'active' && currentItem)) txt += `<br>⏰ <b>${due}</b> line${due === 1 ? '' : 's'} due for review`;
+    if (due && !(session.status === 'active' && currentItem)) txt += `<br>⏰ <b>${due}</b> line${due === 1 ? '' : 's'} due for review <span style="color:#9a958f">(${settings.scope === 'study' ? 'whole study' : 'this chapter'})</span>`;
     if (currentItem && !currentItem.done) {
       txt += `<br>Current line: ${C.itemCorrect(currentItem)}/${C.itemAttempted(currentItem)} so far (${C.itemPct(currentItem)}% of line)`;
     }
@@ -1737,8 +1941,46 @@
     // poll can race Lichess's chapter-data load with an empty tree).
     if (session && loadedForChapter === key && remappedKey !== key) {
       try {
-        if (collectLines().length) { backfillLabels(session); remappedKey = key; }
+        const dataPending = analysis.study && analysis.study.data && analysis.study.data.chapter &&
+          !loadedChapterData(info.chapterId);
+        if (!dataPending && collectLines().length) { backfillLabels(session); remappedKey = key; }
       } catch (e) { /* transient states during load */ }
+    }
+    // Homework request from the toolbar popup (due line / chapter due set /
+    // whole-study due set): consume whenever no session is live in this
+    // tab (also covers clicking the popup while already on this chapter).
+    if (!sessionActive()) {
+      try {
+        const pend = await storage('get', pendingKey);
+        if (pend && pend.studyId === info.studyId && Date.now() - (pend.at || 0) < 10 * 60 * 1000 &&
+            (pend.kind === 'dueAll' || pend.chapterId === info.chapterId)) {
+          await storage('remove', pendingKey);
+          if (pend.kind === 'single') {
+            let line = null;
+            try { line = collectLines().find(l => l.nodes.map(n => n.san).join(' ') === pend.sansKey) || null; } catch (e) { /* not ready */ }
+            if (line) {
+              startNewSession([{ chapterId: pend.chapterId, path: line.path }]);
+              setStatus('Homework loaded from the toolbar popup.');
+            } else {
+              setStatus('That due line no longer exists in this chapter.');
+            }
+          } else {
+            const now = Date.now();
+            const entries = Object.values(catalog).filter(e => e && e.studyId === pend.studyId &&
+              (!pend.chapterId || e.chapterId === pend.chapterId) && typeof e.dueAt === 'number' && e.dueAt <= now);
+            if (entries.length) {
+              startNewSession(pend.kind === 'dueAll'
+                ? { dueEntries: entries, forceScope: 'study' }
+                : { dueEntries: entries });
+              setStatus('Homework loaded from the toolbar popup.');
+            } else {
+              setStatus('No lines are due right now.');
+            }
+          }
+        }
+        // Stale or other-chapter requests are left in place for the tab
+        // that owns that chapter to consume.
+      } catch (e) { /* popup handoff is best-effort */ }
     }
     // Manual chapter switch during a whole-study session: follow the user
     // to the first unfinished line of this chapter (programmatic switches
@@ -1796,12 +2038,14 @@
     getLiveTreeSig: () => liveTreeSig, treeSignatureNow: () => { try { return treeSignature(liveLines()); } catch (e) { return 'ERR ' + e; } },
     // Console diagnostic: __LTrainer.diagnose() — reports gamebook/stamp
     // state and stamped-vs-all live line SANs for the current chapter.
-    diagnose: () => {
+    diagnose: async () => {
       const a = analysis;
       const out = { hasAnalysis: !!a };
       try {
         const info = studyInfo(a);
         out.chapterId = info.chapterId;
+        out.settingsScope = settings.scope;
+        out.sessionScope = session ? (session.scope || null) : null;
         out.gpPresent = !!gpNowSafe();
         const ch = a.study && a.study.data && a.study.data.chapter;
         out.dataChapter = ch ? { id: ch.id, gamebook: ch.gamebook } : null;
@@ -1814,6 +2058,30 @@
         out.allLines = collectAllLines().map(l => l.nodes.map(n => n.san).join(' '));
         out.sessionItems = session ? session.items.length : null;
         out.sessionStatus = session ? session.status : null;
+        out.dueEntries = dueEntriesForScope().map(e => ({
+          chapterId: e.chapterId, path: e.path, label: e.label,
+          sansKey: e.sansKey || null, sansLen: e.sans ? e.sans.length : null,
+          dueAt: e.dueAt ? new Date(e.dueAt).toISOString() : null, lastPct: e.lastPct,
+        }));
+        const refreshedDue = refreshDueSansKeys(dueEntriesForScope().map(e => ({ ...e })));
+        out.dueRefreshed = refreshedDue.map(e => ({ label: e.label, sansKey: e.sansKey || null }));
+        try {
+          const r = await fetch(`https://lichess.org/api/study/${info.studyId}.pgn`, { credentials: 'same-origin' });
+          out.pgnFetchOk = r.ok;
+          if (r.ok) {
+            const games = C.parseStudyPgn(await r.text());
+            out.pgnGames = games.map(g => g.chapterId);
+            const g = games.find(x => x.chapterId === info.chapterId);
+            if (g) {
+              const pgnSans = new Set(C.enumerateLeafLines(g.root, null).map(l => l.nodes.map(n => n.san).join(' ')));
+              out.pgnLeafCount = pgnSans.size;
+              out.dueInPgn = refreshedDue.map(e => ({
+                label: e.label,
+                bySansKey: e.sansKey ? pgnSans.has(e.sansKey) : null,
+              }));
+            }
+          }
+        } catch (e) { out.pgnError = String(e); }
       } catch (e) { out.error = String(e); }
       return out;
     },

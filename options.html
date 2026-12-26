@@ -37,12 +37,6 @@
     <label><input type="radio" name="mode" value="branch"> From its branch point — jump straight to where the line leaves the mainline.</label>
   </fieldset>
   <fieldset>
-    <legend>Schedule lines you complete at 100%?</legend>
-    <label><input type="radio" name="schedulePerfect" value="never"> Never (default) — only lines you miss enter the catalog; a later 100% graduates the line out of it.</label>
-    <label><input type="radio" name="schedulePerfect" value="lapsed"> Only after a miss — track lines you've missed at least once; later 100%s then schedule normally.</label>
-    <label><input type="radio" name="schedulePerfect" value="always"> Always — every completed line is scheduled, including perfect ones.</label>
-  </fieldset>
-  <fieldset>
     <legend>Session scope (also in the panel)</legend>
     <label><input type="radio" name="scope" value="chapter"> This chapter only — one chapter per session.</label>
     <label><input type="radio" name="scope" value="study"> Whole study — lines from every chapter of the study in one shuffled session (handy for FEN/puzzle chapters).</label>
@@ -61,17 +55,16 @@
     <input type="file" id="importFile" accept="application/json,.json" hidden>
   </p>
   <h2>Spaced repetition catalog</h2>
-  <p>Lines you don't complete perfectly are scheduled for review based on their
-     score (perfect lines aren't scheduled by default — see the setting above).
-     Lines that are due can be trained from the panel on their study chapter
-     (<b>⏰ Review N due</b>). Lines below 50% lapse back into the pool immediately,
-     and a line that later scores 100% graduates out of this catalog — its lifetime
-     record stays in the Statistics section below.</p>
+  <p>Every completed line is scheduled for review based on its score and
+     history — cards are never removed, only stretched to longer intervals
+     (capped at 90 days). Lines that are due can be trained from the panel on
+     their study chapter (<b>⏰ Review N due</b>). Lines below 50% lapse back
+     into the pool immediately, and after a lapse a line must pass cleanly
+     twice before its intervals can grow long again.</p>
   <div id="catalogList">Loading…</div>
   <p><button id="clearCatalog">Delete all training data</button></p>
   <h2>Variation statistics</h2>
-  <p>Lifetime record across all sessions (every completed line counts, including
-     perfect ones that aren't scheduled for review).</p>
+  <p>Lifetime record across all sessions (every completed line counts).</p>
   <div id="statsSummary"></div>
   <details id="statsWeak"><summary>Weakest lines</summary><ol id="weakList"></ol></details>
   <details id="statsStrong"><summary>Strongest lines</summary><ol id="strongList"></ol></details>

@@ -111,7 +111,11 @@ card = C.scheduleReview(card, 95, t0); // easy, first rep
 assert.strictEqual(card.reps, 1);
 assert.strictEqual(card.intervalDays, 2);
 assert.strictEqual(card.ease, 2.6);
-assert.strictEqual(card.dueAt, t0 + 2 * C.DAY_MS);
+assert.strictEqual(card.dueAt, C.startOfDayMs(t0) + 2 * C.DAY_MS, 'due dates are day-granular (local midnight)');
+assert.strictEqual(C.startOfDayMs(card.dueAt), card.dueAt, 'dueAt is exactly midnight');
+const dstNext = new Date(C.addDaysMs(new Date(2024, 2, 9).getTime(), 1)); // US DST spring-forward
+assert.strictEqual(dstNext.getDate(), 10);
+assert.strictEqual(dstNext.getHours(), 0, 'addDaysMs stays at local midnight across DST');
 assert.strictEqual(card.bestPct, 95);
 assert.ok(!C.isDue(card, t0));
 
@@ -120,8 +124,8 @@ assert.strictEqual(card.intervalDays, 3);
 assert.strictEqual(card.lastPct, 80);
 assert.strictEqual(card.bestPct, 95);
 
-card = C.scheduleReview(card, 75, t0 + 5 * C.DAY_MS); // good, third rep -> round(3*2.6)=8
-assert.strictEqual(card.intervalDays, 8);
+card = C.scheduleReview(card, 75, t0 + 5 * C.DAY_MS); // good, third rep -> round(3*2.6)=8, ±15% fuzz
+assert.ok(card.intervalDays >= 7 && card.intervalDays <= 9, 'third-rep interval ~8d fuzzed, got ' + card.intervalDays);
 
 card = C.scheduleReview(card, 40, t0 + 13 * C.DAY_MS); // again -> lapse, due now
 assert.strictEqual(card.lapses, 1);
@@ -134,15 +138,44 @@ card = C.scheduleReview(card, 60, t0 + 13 * C.DAY_MS); // hard after lapse -> 1d
 assert.strictEqual(card.intervalDays, 1);
 assert.strictEqual(card.ease, 2.25);
 
-// scheduleDecision: perfect lines by default never enter the catalog, and
-// a perfect score graduates a tracked line out of it.
-assert.strictEqual(C.scheduleDecision('never', 100, false), 'skip');
-assert.strictEqual(C.scheduleDecision('never', 100, true), 'graduate');
-assert.strictEqual(C.scheduleDecision('never', 99, false), 'schedule');
-assert.strictEqual(C.scheduleDecision('lapsed', 100, false), 'skip');
-assert.strictEqual(C.scheduleDecision('lapsed', 100, true), 'schedule');
-assert.strictEqual(C.scheduleDecision('always', 100, false), 'schedule');
-assert.strictEqual(C.scheduleDecision(undefined, 100, false), 'skip', 'unknown mode defaults to never');
+// First-ever perfect: gentle ~7d start, ease untouched, still tracked.
+const pc = C.scheduleReview(C.newCard(t0), 100, t0);
+assert.strictEqual(pc.reps, 1);
+assert.strictEqual(pc.ease, 2.5);
+assert.ok(pc.intervalDays >= 6 && pc.intervalDays <= 8, 'first perfect interval ~7d, got ' + pc.intervalDays);
+assert.strictEqual(pc.dueAt, C.startOfDayMs(t0) + pc.intervalDays * C.DAY_MS);
+
+// Relearning cap: after lapses, easy is capped to good until two
+// consecutive successes since the lapse (reps reset on lapse).
+let rc = { ease: 1.5, intervalDays: 0, reps: 0, lapses: 2, dueAt: t0, lastPct: 40, bestPct: 80, reviews: 9 };
+rc = C.scheduleReview(rc, 95, t0); // capped good -> 1d, ease unchanged
+assert.strictEqual(rc.intervalDays, 1);
+assert.strictEqual(rc.ease, 1.5);
+assert.strictEqual(rc.reps, 1);
+rc = C.scheduleReview(rc, 95, t0 + C.DAY_MS); // second success -> 3d, still capped
+assert.strictEqual(rc.intervalDays, 3);
+assert.strictEqual(rc.reps, 2);
+rc = C.scheduleReview(rc, 95, t0 + 4 * C.DAY_MS); // proven: easy allowed again
+assert.ok(rc.intervalDays >= 5 && rc.intervalDays <= 7, 'post-relearning easy interval ~6d, got ' + rc.intervalDays);
+assert.strictEqual(rc.ease, 1.6);
+
+// Interval ceiling: never exceeds MAX_INTERVAL_DAYS, even on easy growth.
+const big = C.scheduleReview(
+  { ease: 2.8, intervalDays: 80, reps: 6, lapses: 0, dueAt: t0, lastPct: 95, bestPct: 100, reviews: 20 },
+  100, t0 + 200 * C.DAY_MS);
+assert.strictEqual(big.intervalDays, C.MAX_INTERVAL_DAYS);
+
+// Nearest date wins: early extra practice (retrain before the scheduled
+// date) must not push the next review later than already scheduled.
+const sod = C.startOfDayMs(t0);
+let ec = { ease: 2.5, intervalDays: 30, reps: 4, lapses: 0, dueAt: sod + 30 * C.DAY_MS, lastPct: 95, bestPct: 100, reviews: 5 };
+ec = C.scheduleReview(ec, 100, t0); // computed interval would be ~90d, but due date stays at +30d
+assert.strictEqual(ec.dueAt, sod + 30 * C.DAY_MS, 'early practice keeps the sooner scheduled date');
+// ...and a due-today pass always schedules into the future (never stuck due today).
+let dc = { ease: 2.5, intervalDays: 7, reps: 3, lapses: 0, dueAt: sod, lastPct: 80, bestPct: 100, reviews: 4 };
+dc = C.scheduleReview(dc, 100, t0);
+assert.ok(dc.dueAt > sod, 'due-today pass schedules a future date, got ' + new Date(dc.dueAt).toISOString());
+assert.ok(dc.intervalDays >= 20, 'due-today easy interval grows from previous, got ' + dc.intervalDays);
 
 /* ---- lifetime line statistics ---- */
 let ls = C.recordLineStats(null, 66.7, 6, 4, t0);
@@ -184,6 +217,13 @@ assert.strictEqual(mergedCat['S/C/p2'].reviews, 1);
 assert.ok(mergedCat['S/C/p3'], 'new imported entry added');
 const mergedCat2 = C.mergeCatalogs(mergedCat, catB); // idempotent re-import
 assert.strictEqual(mergedCat2['S/C/p1'].reviews, 5);
+// Prefix-related SAN keys match (line extended/shortened since recording).
+assert.ok(C.entriesMatch(
+  { studyId: 'S', chapterId: 'C', sansKey: 'e4 e5 Nf3' },
+  { studyId: 'S', chapterId: 'C', sansKey: 'e4 e5 Nf3 Nc6 d4' }), 'extended line entries match by prefix');
+assert.ok(!C.entriesMatch(
+  { studyId: 'S', chapterId: 'C', sansKey: 'e4 e5 Nf3 Nc6' },
+  { studyId: 'S', chapterId: 'C', sansKey: 'e4 e5 Nf3 d5' }), 'diverging lines do not match');
 
 const stA = { 'S/C/p1': { studyId: 'S', chapterId: 'C', path: 'p1', sansKey: 'e4 Bc5', completions: 2, correctMoves: 9, totalMoves: 12, lastPct: 75, lastAt: 5 } };
 const stB = { 'S/C/p1x': { studyId: 'S', chapterId: 'C', path: 'p1x', sansKey: 'e4 Bc5', completions: 4, correctMoves: 23, totalMoves: 24, lastPct: 100, lastAt: 9 } };

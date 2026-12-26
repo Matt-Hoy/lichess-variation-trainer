@@ -26,10 +26,11 @@ Distribution choice: **Listed on AMO** (public listing, automatic updates).
     per-line mean.
   • End a session any time (or finish it) and get a review screen of the
     lines below 100% — retrain one or all with a click.
-  • Spaced repetition: imperfect lines enter a review catalog scheduled
-    SM-2-style by score; perfect lines are not scheduled by default and
-    graduate out of the pool when later mastered. Due lines surface as a
-    “Review N due” session on the chapter page.
+  • Spaced repetition: every completed line enters a review catalog
+    scheduled SM-2-style by score (intervals capped at 90 days; lines
+    that lapse must pass cleanly twice before intervals grow long
+    again). Due lines surface as a “Review N due” session on the chapter
+    page and in the toolbar popup.
   • Lifetime statistics per line and per chapter (accuracy, misses,
     perfects, lapses) with weakest/strongest/most-missed rankings in the
     settings page.

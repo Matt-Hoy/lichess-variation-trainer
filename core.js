@@ -245,40 +245,85 @@
     };
   }
 
+  const MAX_INTERVAL_DAYS = 90;
+
   /**
    * Update a scheduling card after completing a line with score pct (0-100).
-   * Returns a new card object (input not mutated).
-   *  again (<50): lapse — reps reset, ease down, due immediately (pool)
+   * Returns a new card object (input not mutated). Cards are never
+   * deleted: well-known lines are maintained at long intervals (capped
+   * at MAX_INTERVAL_DAYS, ±15% fuzz) instead of graduating out.
+   *  first-ever perfect: gentle 7d start
+   *  again (<50): lapse — reps reset, ease down (permanent leech
+   *    penalty), due immediately (pool)
    *  hard  (50-69): slow growth, ease down a little
    *  good  (70-89): intervals 1d, 3d, then *ease
-   *  easy  (>=90): faster growth from 2d, ease up
+   *  easy  (>=90): faster growth from 2d, ease up — but after a lapse,
+   *    easy is capped to good until two consecutive successes since the
+   *    lapse (a lucky pass after repeated failures is not mastery)
    */
+  /** Local-midnight floor: due dates are whole days, not timestamps —
+   *  a line due on a given day is due from the moment that day starts. */
+  function startOfDayMs(ts) {
+    const d = new Date(ts);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+
+  /** Add whole calendar days (DST-safe: stays at local midnight, unlike
+   *  fixed 24h*days millisecond addition which drifts an hour). */
+  function addDaysMs(ts, days) {
+    const d = new Date(ts);
+    d.setDate(d.getDate() + days);
+    return d.getTime();
+  }
+
   function scheduleReview(card, pct, now) {
     const c = { ...(card || newCard(now)) };
-    const grade = gradeForPct(pct);
+    const baseDay = startOfDayMs(now);
+    const firstReview = !(c.reviews > 0);
+    const prevDueAt = firstReview ? null : c.dueAt;
+    const prevReps = c.reps || 0;
+    const prevLapses = c.lapses || 0;
+    let grade = gradeForPct(pct);
     c.lastPct = Math.round(pct * 10) / 10;
     c.bestPct = c.bestPct === null || c.bestPct === undefined ? c.lastPct : Math.max(c.bestPct, c.lastPct);
     c.reviews = (c.reviews || 0) + 1;
-    if (grade === 'again') {
-      c.lapses = (c.lapses || 0) + 1;
+    if (pct >= 100 && firstReview) {
+      c.reps = 1;
+      c.intervalDays = 7;
+    } else if (grade === 'again') {
+      c.lapses = prevLapses + 1;
       c.reps = 0;
       c.ease = Math.max(1.3, c.ease - 0.2);
       c.intervalDays = 0;
-      c.dueAt = now; // straight back into the review pool
-    } else if (grade === 'hard') {
-      c.ease = Math.max(1.3, c.ease - 0.15);
-      c.reps = (c.reps || 0) + 1;
-      c.intervalDays = c.reps <= 1 ? 1 : Math.max(1, Math.round(c.intervalDays * 1.2));
-      c.dueAt = now + c.intervalDays * DAY_MS;
-    } else if (grade === 'good') {
-      c.reps = (c.reps || 0) + 1;
-      c.intervalDays = c.reps === 1 ? 1 : c.reps === 2 ? 3 : Math.max(c.intervalDays + 1, Math.round(c.intervalDays * c.ease));
-      c.dueAt = now + c.intervalDays * DAY_MS;
-    } else { // easy
-      c.reps = (c.reps || 0) + 1;
-      c.intervalDays = c.reps === 1 ? 2 : Math.max(c.intervalDays + 1, Math.round(c.intervalDays * c.ease * 1.3));
-      c.ease = Math.min(2.8, c.ease + 0.1);
-      c.dueAt = now + c.intervalDays * DAY_MS;
+      c.dueAt = baseDay; // straight back into today's review pool
+    } else {
+      if (grade === 'easy' && prevLapses > 0 && prevReps < 2) grade = 'good'; // relearning cap
+      if (grade === 'hard') {
+        c.ease = Math.max(1.3, c.ease - 0.15);
+        c.reps = prevReps + 1;
+        c.intervalDays = c.reps <= 1 ? 1 : Math.max(1, Math.round(c.intervalDays * 1.2));
+      } else if (grade === 'good') {
+        c.reps = prevReps + 1;
+        c.intervalDays = c.reps === 1 ? 1 : c.reps === 2 ? 3 : Math.max(c.intervalDays + 1, Math.round(c.intervalDays * c.ease));
+      } else { // easy
+        c.reps = prevReps + 1;
+        c.intervalDays = c.reps === 1 ? 2 : Math.max(c.intervalDays + 1, Math.round(c.intervalDays * c.ease * 1.3));
+        c.ease = Math.min(2.8, c.ease + 0.1);
+      }
+    }
+    if ((c.intervalDays || 0) > 0) {
+      const fuzzed = Math.round(c.intervalDays * (0.85 + Math.random() * 0.3));
+      c.intervalDays = Math.max(1, Math.min(MAX_INTERVAL_DAYS, fuzzed));
+      c.dueAt = addDaysMs(baseDay, c.intervalDays);
+    }
+    // Nearest date wins for early extra practice (e.g. retraining from
+    // the report before the scheduled date): it must not push the next
+    // review later than already scheduled. Only when the previous due
+    // date is still in the future — an on-time/overdue pass always
+    // schedules afresh into the future (never leaves it due today).
+    if (grade !== 'again' && typeof prevDueAt === 'number' && prevDueAt > baseDay) {
+      c.dueAt = Math.max(Math.min(prevDueAt, c.dueAt), addDaysMs(baseDay, 1));
     }
     c.ease = Math.round(c.ease * 100) / 100;
     return c;
@@ -288,16 +333,6 @@
     return !!card && typeof card.dueAt === 'number' && card.dueAt <= now;
   }
 
-  /**
-   * Whether a completed line should enter/stay in the catalog, given the
-   * schedulePerfect setting:
-   *  'never'   (default): 100% lines are never scheduled; a 100% on a line
-   *            already tracked graduates it out of the catalog.
-   *  'lapsed': only lines missed at least once are tracked; after that,
-   *            results (including 100%) schedule normally.
-   *  'always': every completed line is scheduled (original behaviour).
-   * Returns 'schedule' | 'skip' | 'graduate'.
-   */
   /* -------- lifetime per-line statistics (independent of scheduling) -------- */
   function newLineStats() {
     return {
@@ -326,13 +361,6 @@
   function accuracyOf(s) {
     if (!s || !s.totalMoves) return null;
     return Math.round((s.correctMoves / s.totalMoves) * 1000) / 10;
-  }
-
-  function scheduleDecision(mode, pct, hasCard) {
-    if (pct < 100) return 'schedule';
-    if (mode === 'always') return 'schedule';
-    if (mode === 'lapsed') return hasCard ? 'schedule' : 'skip';
-    return hasCard ? 'graduate' : 'skip'; // 'never' and unknown values
   }
 
   function overallStats(session) {
@@ -427,7 +455,9 @@
   function entriesMatch(a, b) {
     if (!a || !b || a.studyId !== b.studyId || a.chapterId !== b.chapterId) return false;
     const ka = entrySansKey(a), kb = entrySansKey(b);
-    if (ka && kb) return ka === kb;
+    // Prefix either way: the same line recorded before/after the chapter
+    // was extended or shortened at its end.
+    if (ka && kb) return ka === kb || ka.startsWith(kb + ' ') || kb.startsWith(ka + ' ');
     if (a.path && b.path && a.path === b.path) return true;
     return !!(a.label && a.label === b.label && a.path && b.path &&
       a.path.length === b.path.length && a.path.slice(0, -4) === b.path.slice(0, -4));
@@ -589,7 +619,7 @@
     enumerateLeafLines, startPathFor, userMovePositions,
     fisherYates, createSession, recordResult, moveLabel, labelFor,
     itemCorrect, itemAttempted, itemPct, itemAttemptedPct, finishItem,
-    DAY_MS, gradeForPct, newCard, scheduleReview, isDue, scheduleDecision,
+    DAY_MS, gradeForPct, newCard, scheduleReview, isDue, MAX_INTERVAL_DAYS, startOfDayMs, addDaysMs,
     newLineStats, recordLineStats, accuracyOf,
     entrySansKey, entriesMatch, mergeCatalogs, mergeStats, mergeSessions,
     overallStats, lineLabel, formatReport,

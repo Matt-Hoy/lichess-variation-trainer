@@ -7,8 +7,6 @@ async function load() {
   const s = bag[KEY] || {};
   const mode = s.mode || 'full';
   document.querySelectorAll('input[name="mode"]').forEach(r => { r.checked = r.value === mode; });
-  const sp = ['never', 'lapsed', 'always'].includes(s.schedulePerfect) ? s.schedulePerfect : 'never';
-  document.querySelectorAll('input[name="schedulePerfect"]').forEach(r => { r.checked = r.value === sp; });
   const scopeVal = s.scope === 'study' ? 'study' : 'chapter';
   document.querySelectorAll('input[name="scope"]').forEach(r => { r.checked = r.value === scopeVal; });
   const so = s.statsOpen || {};
@@ -26,9 +24,6 @@ async function save(patch) {
 }
 document.querySelectorAll('input[name="mode"]').forEach(r => {
   r.addEventListener('change', () => save({ mode: r.value }));
-});
-document.querySelectorAll('input[name="schedulePerfect"]').forEach(r => {
-  r.addEventListener('change', () => save({ schedulePerfect: r.value }));
 });
 document.querySelectorAll('input[name="scope"]').forEach(r => {
   r.addEventListener('change', () => save({ scope: r.value }));
@@ -58,6 +53,19 @@ async function loadCatalogList() {
     el.textContent = 'No lines scheduled yet — complete a line in a training session and it will appear here.';
     return;
   }
+  // Day-granular due dates: floor legacy timestamps to local midnight for
+  // display, and persist the migration so storage catches up.
+  const Core = window.__LTrainerCore;
+  if (Core && Core.startOfDayMs) {
+    let catalogDirty = false;
+    for (const e of entries) {
+      if (typeof e.dueAt === 'number') {
+        const f = Core.startOfDayMs(e.dueAt);
+        if (f !== e.dueAt) { e.dueAt = f; catalogDirty = true; }
+      }
+    }
+    if (catalogDirty) browser.storage.local.set({ 'ltrainer.catalog': cat }).catch(() => {});
+  }
   entries.sort((a, b) => (a.dueAt || 0) - (b.dueAt || 0));
   const now = Date.now();
   const groups = new Map();
@@ -68,15 +76,18 @@ async function loadCatalogList() {
   }
   let html = '';
   for (const g of groups.values()) {
-    html += `<h3><a href="https://lichess.org/study/${esc(g.studyId)}/${esc(g.chapterId)}" target="_blank" rel="noopener">${esc(g.name)}</a> ${deleteChapterBtn(g)}</h3><ul>`;
+    const gk = `${g.studyId}/${g.chapterId}`;
+    html += `<details class="chapterGroup" data-group="${esc(gk)}"><summary><a href="https://lichess.org/study/${esc(g.studyId)}/${esc(g.chapterId)}" target="_blank" rel="noopener">${esc(g.name)}</a> ${deleteChapterBtn(g)}</summary><ul>`;
     for (const e of g.items) {
       const due = e.dueAt <= now ? '<b>Due now</b>' : new Date(e.dueAt).toLocaleDateString();
       html += `<li><b>${esc(e.label || 'Line')}</b> — last ${e.lastPct ?? '—'}%` +
         ` (best ${e.bestPct ?? '—'}%) · ${e.reps || 0} reps · ${e.lapses || 0} lapses · next: ${due}</li>`;
     }
-    html += '</ul>';
+    html += '</ul></details>';
   }
   el.innerHTML = html;
+  const openState = ((bag && bag['ltrainer.settings']) || {}).catalogOpen || {};
+  el.querySelectorAll('details.chapterGroup').forEach(d => { d.open = !!openState[d.dataset.group]; });
 }
 
 function deleteChapterBtn(g) {
@@ -107,8 +118,27 @@ async function deleteChapterData(studyId, chapterId, name) {
 document.addEventListener('click', ev => {
   const b = ev.target.closest && ev.target.closest('[data-delete-chapter]');
   if (!b) return;
+  ev.preventDefault(); // inside a <summary>: don't also toggle the group
   deleteChapterData(b.dataset.study, b.dataset.chapter, b.dataset.name || 'this chapter');
 });
+
+// Catalog chapter groups: persist open/closed state; chapter-title links
+// open in a new tab without toggling the group.
+const catalogListEl = document.getElementById('catalogList');
+catalogListEl.addEventListener('toggle', ev => {
+  const d = ev.target;
+  if (!d || !d.classList || !d.classList.contains('chapterGroup')) return;
+  const cur = {};
+  document.querySelectorAll('details.chapterGroup').forEach(x => { cur[x.dataset.group] = !!x.open; });
+  save({ catalogOpen: cur });
+}, true);
+catalogListEl.addEventListener('click', ev => {
+  const a = ev.target.closest && ev.target.closest('summary a');
+  if (!a) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  window.open(a.href, '_blank', 'noopener');
+}, true);
 
 document.getElementById('clearCatalog').addEventListener('click', async () => {
   if (!confirm('Delete ALL training data from this browser?\n\nThis clears the entire review catalog, all lifetime statistics, and every saved session. This cannot be undone.')) return;
@@ -151,9 +181,9 @@ async function loadStatsList() {
       ` — ${g.lines} lines · ${a}% lifetime (${g.correct}/${g.moves} moves) · ${g.perfects} perfect · ${g.lapses} lapses · ${g.completions} completions ${deleteChapterBtn(g)}</li>`;
   }).join('') + '</ul>';
   const withAcc = entries.filter(e => acc(e) !== null);
-  const weakest = [...withAcc].sort((x, y) => (acc(x) - acc(y)) || (y.misses - x.misses)).slice(0, 10);
-  const strongest = [...withAcc].sort((x, y) => (acc(y) - acc(x)) || (y.completions - x.completions)).slice(0, 10);
-  const mostMissed = [...entries].filter(e => e.misses > 0).sort((x, y) => y.misses - x.misses).slice(0, 10);
+  const weakest = [...withAcc].sort((x, y) => (acc(x) - acc(y)) || (y.misses - x.misses));
+  const strongest = [...withAcc].sort((x, y) => (acc(y) - acc(x)) || (y.completions - x.completions));
+  const mostMissed = [...entries].filter(e => e.misses > 0).sort((x, y) => y.misses - x.misses);
   document.getElementById('weakList').innerHTML = weakest.length ? weakest.map(row).join('') : '<li>None yet</li>';
   document.getElementById('strongList').innerHTML = strongest.length ? strongest.map(row).join('') : '<li>None yet</li>';
   document.getElementById('missedList').innerHTML = mostMissed.length ? mostMissed.map(row).join('') : '<li>No missed moves recorded</li>';

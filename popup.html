@@ -2,17 +2,40 @@
 <html>
 <head><meta charset="utf-8">
 <style>
-  body { font: 13px/1.5 system-ui, sans-serif; margin: 12px; width: 280px; }
-  button { margin: 4px 0; padding: 6px 10px; }
-  p { margin: 6px 0; color: #444; }
+  html { background: #262421; color-scheme: dark; }
+  body { font: 13px/1.45 system-ui, sans-serif; background: #262421; color: #ededed; margin: 0; width: 320px; }
+  .head { background: #322f2c; padding: 10px 12px; font-weight: 700; font-size: 13px; letter-spacing: .02em; }
+  .body { padding: 10px 12px; }
+  button { background: #3d9a50; color: #fff; border: 0; border-radius: 6px; padding: 6px 10px;
+    font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; width: 100%; margin: 4px 0; }
+  button.secondary { background: #4d4a47; }
+  button:hover { filter: brightness(1.12); }
+  .dueHead { font-weight: 700; margin: 2px 0 8px; }
+  ol.lines { margin: 0 0 4px; padding: 0; list-style: none; max-height: 300px; overflow-y: auto; }
+  ol.lines li { display: flex; gap: 8px; padding: 4px 6px; border-radius: 6px; align-items: baseline; }
+  ol.lines li:nth-child(odd) { background: rgba(255,255,255,.04); }
+  li.clickable { cursor: pointer; }
+  li.clickable:hover { background: rgba(255,255,255,.09); }
+  .lab { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cnt { color: #9a958f; font-size: 11px; white-space: nowrap; }
+  .hint { font-size: 11px; color: #9a958f; margin: 8px 0; }
+  .none { color: #cfc9c2; margin: 2px 0 8px; }
+  .row { display: flex; gap: 6px; }
+  .row button { flex: 1; }
 </style></head>
 <body>
-  <b>Lichess Variation Trainer</b>
-  <p>Open an interactive-lesson (gamebook) study chapter on lichess.org.
-     The trainer panel appears at the top-right of the board — press
-     “Start shuffled session” there.</p>
-  <button id="toggle">Show/hide panel on current tab</button><br>
-  <button id="openOptions">Settings</button>
+  <div class="head">♟ Lichess Variation Trainer</div>
+  <div class="body">
+    <div id="dueBox">Loading homework…</div>
+    <p class="hint">Open an interactive-lesson (gamebook) study chapter on lichess.org.
+       The trainer panel appears at the top-right of the board — press
+       “Start shuffled session” there.</p>
+    <div class="row">
+      <button id="toggle" class="secondary">Show/hide panel</button>
+      <button id="openOptions" class="secondary">Settings</button>
+    </div>
+  </div>
+  <script src="core.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
