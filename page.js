@@ -322,8 +322,21 @@
       return;
     }
 
+    const parWasMyMove = positionColor(parNode) === (currentItem.orientation || session.orientation);
     const isBad = a.path !== '' && !onTarget;
     if (isBad) {
+      // Stale native auto-next race: a Lichess timer scheduled before our
+      // patch (e.g. by the GamebookPlayCtrl constructor when the chapter
+      // is first put in play mode) captures the NATIVE next, which plays
+      // the mainline move for the opponent — off-target on a variation
+      // line, flashing red "bad" feedback. Undo an opponent's off-target
+      // move synchronously instead; the re-jump recomputes 'good' and our
+      // auto-advance plays the accepted move. (The user's own wrong
+      // moves have parWasMyMove true and keep the normal bad/retry flow.)
+      if (!parWasMyMove && acc && currentItem.path.startsWith(parPath)) {
+        a.userJump(parPath);
+        return;
+      }
       state.feedback = 'bad';
       if (!state.comment) state.comment = (acc && acc.gamebook && acc.gamebook.deviation) || undefined;
     } else if (!acc) {
@@ -337,7 +350,6 @@
 
     // ---- scoring (first attempt per user-move position only) ----
     if (!positioning && !navigateBack && !replaying && currentItem && !currentItem.done) {
-      const parWasMyMove = positionColor(parNode) === (currentItem.orientation || session.orientation);
       if (state.feedback === 'bad' && parWasMyMove) {
         if (C.recordResult(currentItem, parPath, false)) { saveSession(); refreshPanelStats(); }
       } else if (onTarget && parWasMyMove && a.path.length === parPath.length + 2) {
@@ -394,11 +406,15 @@
     }
 
     // ---- auto-advance opponent moves / retry wrong moves ----
+    // Delays deliberately beat Lichess's native equivalents (good: 300ms
+    // at root / 1000ms elsewhere; bad: 800ms): a native timer scheduled
+    // before our patch captured the native next/retry and must not win
+    // the race (it would play the mainline move — see the isBad guard).
     if (!state.comment) {
       if (state.feedback === 'good') {
-        autoTimer = setTimeout(() => { if (gp && gp.state === state) ourNext(); }, a.path ? 350 : 600);
+        autoTimer = setTimeout(() => { if (gp && gp.state === state) ourNext(); }, a.path ? 250 : 150);
       } else if (state.feedback === 'bad') {
-        autoTimer = setTimeout(() => { if (gp && gp.state === state) ourRetry(); }, 900);
+        autoTimer = setTimeout(() => { if (gp && gp.state === state) ourRetry(); }, 700);
       }
     }
   }
@@ -1269,7 +1285,7 @@
       .hint { font-size:11px; color:#9a958f; margin-top:6px; }
     </style>
     <div class="panel" id="panel">
-      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 11</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
+      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 12</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
       <div class="body" id="mainBody">
         <div class="row">
           <label for="modeSel">Start lines:</label>

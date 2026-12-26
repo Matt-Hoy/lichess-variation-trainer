@@ -494,6 +494,20 @@ async function main() {
   await sleep(60);
   ok(hostEl.style.display === '' && sessionStorage.getItem('ltrainer.panelHidden') === '0', 'chip reopens panel in this tab');
   ok(!('hidden' in (store['ltrainer.settings'] || {})), 'hidden is never persisted to synced settings');
+  // Stale native auto-next race: an off-target opponent move (mainline
+  // child instead of the accepted variation move) is undone synchronously
+  // instead of flashing bad feedback; the accepted move then auto-plays.
+  modeSel.value = 'branch';
+  modeSel.dispatchEvent(new Event('change'));
+  await window.__LTrainer.startNewSession([{ chapterId: 'CHAP', path: VAR_PATH }]);
+  const vs = window.__LTrainer.getSession();
+  const vItem = vs && vs.items[0];
+  ok(vItem && vItem.startPath === 'e2e7NgNbd2', 'variation session starts at branch point, opponent to move');
+  A.userJump('e2e7NgNbd2e5'); // stale native next: mainline child exd4 instead of accepted d5
+  ok(A.path === 'e2e7NgNbd2', 'off-target opponent move undone synchronously (no red flash)');
+  await sleep(600);
+  ok(A.path === 'e2e7NgNbd2d7' && A.gamebookPlay().state.feedback === 'play', 'accepted opponent move auto-played after correction');
+  ok(Object.keys(vItem.results).length === 0, 'stale opponent move did not affect score');
   out.push('RESULT item sans=' + item.sans.join(' ') + ' pct=' + item.pct);
   document.getElementById('result').textContent = out.join('\n');
 }
