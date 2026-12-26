@@ -282,6 +282,13 @@ const fenSub = C.createSession({
 });
 assert.strictEqual(fenSub.items.length, 2, 'FEN chapter: both leaves trainable for black');
 assert.ok(fenSub.items.every(i => i.totalUserMoves >= 1), 'FEN chapter user moves counted');
+// No FEN header: root ply/turn derived from the first move number.
+const noFen = C.parseStudyPgn('[ChapterURL "https://lichess.org/study/S/C"]\n\n23... Bd5 24. Qxd5 *');
+assert.strictEqual(noFen[0].rootPly, 45, 'rootPly derived from first move number (black to move at 23)');
+assert.strictEqual(noFen[0].turn, 'black');
+const noFenLines = C.enumerateLeafLines(noFen[0].root, null);
+assert.strictEqual(C.userMovePositions(noFenLines[0], 'full', 'black', noFen[0].rootPly).length, 1,
+  'black user move counted with derived parity');
 
 /* Lichess writes a variation AFTER the move it replaces: (4...Be7) is an
  * alternative to 4...Ngf6, not a continuation after it. (Regression: the

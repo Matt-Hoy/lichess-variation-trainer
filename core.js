@@ -543,11 +543,13 @@
     const IDCH = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
     return gamesRaw.map(({ headers: h, movetext }) => {
       const fen = h.FEN || '';
-      const rootPly = rootPlyFromFen(fen);
-      const root = { id: '', san: '', ply: rootPly, uci: '', children: [], gamebook: {} };
+      const fenParts = fen ? fen.trim().split(/\s+/) : [];
+      let turn = fenParts[1] === 'b' ? 'black' : fenParts[1] === 'w' ? 'white' : null;
+      let rootPly = rootPlyFromFen(fen);
       // Tokenize movetext: parens are structural; comments/NAGs/move
       // numbers/results carry no moves.
       const tokens = [];
+      let firstNumPly = null;
       let i = 0;
       while (i < movetext.length) {
         const c = movetext[i];
@@ -561,10 +563,19 @@
         i = j;
         if (tok.startsWith('$')) continue;                       // NAG
         if (/^(1-0|0-1|1\/2-1\/2|\*)$/.test(tok)) continue;      // result
+        if (firstNumPly === null) {
+          const nm = tok.match(/^(\d+)(\.\.\.|\.)/);
+          if (nm) firstNumPly = (parseInt(nm[1], 10) - 1) * 2 + (nm[2].length > 1 ? 1 : 0);
+        }
         tok = tok.replace(/^\d+\.+/, '');                        // "3." / "3..." prefix
         if (!tok || tok === '...') continue;
         tokens.push(tok);
       }
+      // No FEN header: derive the root ply from the first move number
+      // ("23..." = black to move at move 23) so mover parity is right.
+      if (!fen && firstNumPly !== null) rootPly = firstNumPly;
+      if (!turn && firstNumPly !== null) turn = firstNumPly % 2 === 1 ? 'black' : 'white';
+      const root = { id: '', san: '', ply: rootPly, uci: '', children: [], gamebook: {} };
       let counter = 0;
       const nextId = () => IDCH[counter % 62] + IDCH[Math.floor(counter++ / 62) % 62];
       const parentOf = new Map();
@@ -609,7 +620,7 @@
         chapterName: h.ChapterName || null,
         mode: h.ChapterMode || null,
         orientation: h.Orientation || null,
-        fen, rootPly, root,
+        fen, rootPly, turn, root,
       };
     });
   }

@@ -34,6 +34,15 @@ const MOCK_PGN = [
   '',
   '1. e4 e5 *',
   '',
+  '[StudyName "Tactics"]',
+  '[ChapterName "01a2af19-e18d-7114-8123-5e2e0c3e7461"]',
+  '[ChapterURL "https://lichess.org/study/STUDY/CHAP4"]',
+  '[Orientation "auto"]',
+  '[ChapterMode "gamebook"]',
+  '[FEN "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"]',
+  '',
+  '2... Bd5 *',
+  '',
 ].join('\n');
 window.fetch = async url => {
   if (String(url).includes('/api/study/')) return { ok: true, text: async () => MOCK_PGN };
@@ -78,6 +87,9 @@ const root2 = { id: '', ply: 0, fen: 'root2 fen', children: [d4root], gamebook: 
  * controller or node stamps, whatever the trainer does */
 const e4x = n('e2', 'e4', 'e2e4', 1);
 const root3 = { id: '', ply: 0, fen: 'root3 fen', children: [e4x], gamebook: {} };
+/* fourth mock chapter: Black-to-move FEN puzzle (root ply 3, one Bd5 move) */
+const bd5leaf = n('Bd', 'Bd5', 'c1d5', 4);
+const root4 = { id: '', ply: 3, fen: 'root4 fen', children: [bd5leaf], gamebook: {} };
 function walkNodes(r, fn) { fn(r); (r.children || []).forEach(c => walkNodes(c, fn)); }
 function unstamp(r) { walkNodes(r, nd => { delete nd.gamebook; }); }
 function stampAll(r) { walkNodes(r, nd => { nd.gamebook = {}; }); }
@@ -115,6 +127,12 @@ const gp2 = {
   next() {}, retry() {}, solution() {}, redraw() {},
   isMyMove() { return A.node.ply % 2 === 0; },
 };
+const gp4 = {
+  state: null,
+  makeState() { this.state = { feedback: 'play', showHint: false, init: false }; },
+  next() {}, retry() {}, solution() {}, redraw() {},
+  isMyMove() { return A.node.ply % 2 === 1; }, // black orientation: my move on odd ply
+};
 let curChapId = 'CHAP';
 let dataChapId = 'CHAP'; // chapter whose DATA/tree is loaded (lags curChapId when dataLag)
 let dataLag = false;     // simulate a dropped/throttled reload: data+tree follow only on xhrReload
@@ -123,10 +141,12 @@ const previews = new Map([
   ['CHAP', { id: 'CHAP', name: '1. Scotch Game', orientation: 'white' }],
   ['CHAP2', { id: 'CHAP2', name: 'Tactics 1', orientation: 'white' }],
   ['CHAP3', { id: 'CHAP3', name: 'Normal chapter', orientation: 'white' }],
+  ['CHAP4', { id: 'CHAP4', name: '01a2af19-e18d-7114-8123-5e2e0c3e7461', orientation: 'white' }],
 ]);
 const nodeAtPath3 = makeNodeAtPath(root3);
-const trees = { CHAP: { root, nodeAtPath }, CHAP2: { root: root2, nodeAtPath: nodeAtPath2 }, CHAP3: { root: root3, nodeAtPath: nodeAtPath3 } };
-const gps = { CHAP: gp, CHAP2: gp2, CHAP3: undefined };
+const nodeAtPath4 = makeNodeAtPath(root4);
+const trees = { CHAP: { root, nodeAtPath }, CHAP2: { root: root2, nodeAtPath: nodeAtPath2 }, CHAP3: { root: root3, nodeAtPath: nodeAtPath3 }, CHAP4: { root: root4, nodeAtPath: nodeAtPath4 } };
+const gps = { CHAP: gp, CHAP2: gp2, CHAP3: undefined, CHAP4: gp4 };
 
 const A = {
   study: {
@@ -163,7 +183,7 @@ const A = {
   tree: { root, nodeAtPath },
   node: root, path: '',
   visibleChildren: node => (node.children || []).filter(k => !k.comp),
-  chessground: { shapes: null, setShapes(s) { this.shapes = s; } },
+  chessground: { shapes: null, setShapes(s) { this.shapes = s; }, setAutoShapes(s) { this._auto = s; } },
   gamebookPlay: () => (dataChapId === 'CHAP2' && !chap2Playing) ? undefined : gps[dataChapId],
   // Mimic Lichess: onJump/makeState only when path changed; showGround (chessground config) always runs at jump end.
   userJump(p) { const changed = p !== this.path; this.path = p; this.node = this.tree.nodeAtPath(p); const g = this.gamebookPlay(); if (changed && g) g.makeState(); this.showGround(); },
@@ -429,7 +449,9 @@ async function main() {
   const wst = window.__LTrainer.getSession();
   ok(wst && wst.scope === 'study' && wst.items.some(i => i.chapterId === 'CHAP2'), 'whole-study session includes second chapter lines (owner gamebook chapter forced into play mode)');
   ok(wst.items.some(i => i.chapterId === 'CHAP'), 'whole-study session includes first chapter lines');
-  ok(wst.items.length === 4, 'unstamped variation survived resolution via fallback (items=' + wst.items.length + ')');
+  ok(wst.items.length === 5, 'unstamped variation survived resolution via fallback (items=' + wst.items.length + ')');
+  ok(wst.items.some(i => i.chapterId === 'CHAP4' && i.label === 'Initial Position' && i.sans.join(' ') === 'Bd5'),
+    'auto-orientation FEN chapter included with black orientation from FEN turn');
   ok(!wst.items.some(i => i.chapterId === 'CHAP3'), 'non-lesson chapter contributes no lines and does not hang collection');
   ok(collectMs < 3000, 'PGN collection finishes without visiting chapters (took ' + collectMs + 'ms)');
   const curIt = wst.items[wst.currentIndex];
@@ -443,6 +465,7 @@ async function main() {
   await sleep(900);
   ok(window.__LTrainer.getSession().currentIndex === otherIdx && A.study.currentChapter().id === wst.items[otherIdx].chapterId, 'cross-chapter row jump switches chapter and lands on that line');
   ok(A.gamebookPlay().state && A.gamebookPlay().state.feedback === 'play', 'board playable after chapter switch');
+  ok(Array.isArray(A.chessground._auto) && A.chessground._auto.length === 0, 'engine auto-shapes cleared at line start (no arrow flash)');
   // A line whose SAN no longer exists in its chapter is dropped on visit
   // and training advances to another line instead of breaking.
   const sessNow = window.__LTrainer.getSession();
@@ -542,6 +565,7 @@ async function main() {
   // the toolbar popup) is consumed on this chapter and auto-starts it.
   hostEl.shadowRoot.querySelector('#btnEnd').click();
   await sleep(200);
+  ok(!hostEl.shadowRoot.querySelector('#btnResume'), 'no Resume button after deliberately ending a session');
   store['ltrainer.pending'] = { kind: 'single', studyId: 'STUDY', chapterId: 'CHAP', sansKey: 'e4 e5 Nf3 Nc6 d4 d5 Nxe5', at: Date.now() };
   await sleep(1800); // poll ticks + session start
   const ps = window.__LTrainer.getSession();
@@ -590,7 +614,7 @@ async function main() {
     await sleep(200);
   }
   ok(hostEl.shadowRoot.querySelector('#status').textContent.includes('Could not switch chapter'), 'failed switch reports retryable status');
-  ok(ws.items.length === 4 && ws.status === 'active', 'session preserved after failed chapter switch');
+  ok(ws.items.length === 5 && ws.status === 'active', 'session preserved after failed chapter switch');
   dataLag = false; dropReload = false;
   // Cross-chapter due entry: counting follows settings scope (current
   // chapter), and a due request for another chapter auto-widens to study

@@ -320,6 +320,8 @@
       studyName: study && study.data ? (study.data.name || null) : null,
       chapterId: chapter ? chapter.id : null,
       chapterName: chapter ? chapter.name : '(chapter)',
+      chapterOrientation: (study && study.data && study.data.chapter && study.data.chapter.setup)
+        ? (study.data.chapter.setup.orientation || null) : null,
       orientation: a.data && a.data.orientation ? a.data.orientation : 'white',
       rootPly: a.tree && a.tree.root ? a.tree.root.ply : 0,
     };
@@ -660,6 +662,17 @@
 
   function sleepMs(ms) { return new Promise(r => setTimeout(r, ms)); }
 
+  /** Clear engine/variation auto-shapes. A chapter that loads in analyse
+   *  mode (owner's own) shows the server-eval best-move arrow until play
+   *  mode engages (isCevalAllowed flips false) — clearing at that moment
+   *  and at line start keeps the solution from flashing on screen. */
+  function clearAutoShapes() {
+    try {
+      const cg = analysis && analysis.chessground;
+      if (cg && typeof cg.setAutoShapes === 'function') cg.setAutoShapes([]);
+    } catch (e) { /* best-effort */ }
+  }
+
   function gpNowSafe() {
     try { return analysis && typeof analysis.gamebookPlay === 'function' ? analysis.gamebookPlay() : null; }
     catch (e) { return null; }
@@ -753,6 +766,7 @@
           if (ch.gamebook === false) { expectingChapterId = null; return true; }
           if (ch.gamebook && !g) {
             ensureGamebookPlay(targetId);
+            clearAutoShapes();
             if (!forcedAt) forcedAt = Date.now();
             else if (Date.now() - forcedAt > 2000) { expectingChapterId = null; return true; }
           } else if (ch.gamebook && g && !n && forcedAt && Date.now() - forcedAt > 2000) {
@@ -914,6 +928,7 @@
     // jump to the root runs showGround with the pre-advance (locked) state,
     // and redraw alone doesn't necessarily re-apply movable settings.
     try { if (analysis.showGround) analysis.showGround(); } catch (e) { /* older Lichess builds */ }
+    clearAutoShapes(); // no engine best-move arrow flash at line start
     relabelPlayAgain(); // restore native wording once a line is underway again
     setTimeout(() => { positioning = false; }, 60);
     saveSession();
@@ -1141,7 +1156,8 @@
       let lines = [];
       try { lines = C.enumerateLeafLines(g.root, null); } catch (e) { lines = []; }
       if (!lines.length || lines.every(l => !(l.nodes || []).length)) continue;
-      const orientation = g.orientation || preview.orientation || 'white';
+      const validColor = c => (c === 'white' || c === 'black') ? c : null;
+      const orientation = validColor(g.orientation) || validColor(g.turn) || validColor(preview.orientation) || 'white';
       const chapterName = preview.name || g.chapterName || info0.chapterName;
       let onlyPaths;
       if (dueEntries) {
@@ -1193,7 +1209,8 @@
         if (ch && ch.gamebook === false) skippedNonLesson++;
         continue;
       }
-      const orientation = preview.orientation || info.orientation;
+      const validColorV = c => (c === 'white' || c === 'black') ? c : null;
+      const orientation = validColorV(info.chapterOrientation) || validColorV(preview.orientation) || validColorV(info.orientation) || 'white';
       const rootPly = analysis.tree.root.ply;
       const chapterName = preview.name || info.chapterName;
       let onlyPaths = onlyByChapter ? onlyByChapter.get(chapId) : undefined;
@@ -1518,7 +1535,7 @@
       .hint { font-size:11px; color:#9a958f; margin-top:6px; }
     </style>
     <div class="panel" id="panel">
-      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 32</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
+      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 35</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
       <div class="body" id="mainBody">
         <div class="row">
           <label for="modeSel">Start lines:</label>
@@ -1784,7 +1801,11 @@
     controlsSignature = sig;
     // A saved session with status 'active' is NOT live after a page reload
     // (currentItem is null) — it must offer Resume, not the live controls.
-    const resumable = !!(session && session.items.some(i => !i.done));
+    // Only sessions interrupted mid-flight (status still 'active' in
+    // storage, e.g. tab reloaded) offer Resume. A session the user
+    // deliberately ended ('ended') or finished must not bounce them
+    // back in a Resume -> End loop; Report/Start remain available.
+    const resumable = !!(session && session.status === 'active' && session.items.some(i => !i.done));
     let html = '';
     if (!live) {
       html += '<button id="btnStart">▶ Start shuffled session</button>';
@@ -2104,6 +2125,13 @@
         let tot = 0, stamped = 0;
         (function walk(n) { tot++; if (n.gamebook != null) stamped++; (n.children || []).forEach(walk); })(a.tree.root);
         out.stamps = stamped + '/' + tot;
+        out.rootPly = a.tree && a.tree.root ? a.tree.root.ply : null;
+        out.rootFen = a.tree && a.tree.root ? a.tree.root.fen : null;
+        out.dataOrientation = a.data ? a.data.orientation : null;
+        out.setupOrientation = (a.study && a.study.data && a.study.data.chapter && a.study.data.chapter.setup)
+          ? a.study.data.chapter.setup.orientation : null;
+        out.currentItemOrientation = (session && session.items[session.currentIndex])
+          ? session.items[session.currentIndex].orientation : null;
         out.stampedLines = collectLines().map(l => l.nodes.map(n => n.san).join(' '));
         out.allLines = collectAllLines().map(l => l.nodes.map(n => n.san).join(' '));
         out.sessionItems = session ? session.items.length : null;
