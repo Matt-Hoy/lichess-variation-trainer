@@ -68,26 +68,80 @@ async function loadCatalogList() {
   }
   entries.sort((a, b) => (a.dueAt || 0) - (b.dueAt || 0));
   const now = Date.now();
-  const groups = new Map();
+  const metaAll = (bag && bag['ltrainer.studyMeta']) || {};
+  const studies = new Map();
   for (const e of entries) {
-    const gk = `${e.studyId}/${e.chapterId}`;
-    if (!groups.has(gk)) groups.set(gk, { name: e.chapterName || e.chapterId, studyId: e.studyId, chapterId: e.chapterId, items: [] });
-    groups.get(gk).items.push(e);
-  }
-  let html = '';
-  for (const g of groups.values()) {
-    const gk = `${g.studyId}/${g.chapterId}`;
-    html += `<details class="chapterGroup" data-group="${esc(gk)}"><summary><a href="https://lichess.org/study/${esc(g.studyId)}/${esc(g.chapterId)}" target="_blank" rel="noopener">${esc(g.name)}</a> ${deleteChapterBtn(g)}</summary><ul>`;
-    for (const e of g.items) {
-      const due = e.dueAt <= now ? '<b>Due now</b>' : new Date(e.dueAt).toLocaleDateString();
-      html += `<li><b>${esc(e.label || 'Line')}</b> — last ${e.lastPct ?? '—'}%` +
-        ` (best ${e.bestPct ?? '—'}%) · ${e.reps || 0} reps · ${e.lapses || 0} lapses · next: ${due}</li>`;
+    if (!studies.has(e.studyId)) studies.set(e.studyId, { id: e.studyId, chapters: new Map() });
+    const st = studies.get(e.studyId);
+    if (!st.chapters.has(e.chapterId)) {
+      st.chapters.set(e.chapterId, { name: e.chapterName || e.chapterId, studyId: e.studyId, chapterId: e.chapterId, items: [], sample: e });
     }
-    html += '</ul></details>';
+    st.chapters.get(e.chapterId).items.push(e);
+  }
+  const studyTitle = st => {
+    const meta = metaAll[st.id];
+    if (meta && meta.name) return meta.name;
+    for (const g of st.chapters.values()) if (g.sample && g.sample.studyName) return g.sample.studyName;
+    return 'Study ' + st.id;
+  };
+  const chapterOrderKey = g => {
+    const meta = metaAll[g.studyId];
+    if (meta && Array.isArray(meta.chapters)) {
+      const i = meta.chapters.findIndex(c => c.id === g.chapterId);
+      if (i >= 0) return i;
+    }
+    if (g.sample && typeof g.sample.chapterIndex === 'number') return g.sample.chapterIndex;
+    const m = String(g.name).match(/^\s*(\d+)\./);
+    return m ? parseInt(m[1], 10) : 999;
+  };
+  let html = '';
+  const studyList = [...studies.values()].sort((a, b) => studyTitle(a).localeCompare(studyTitle(b)));
+  for (const st of studyList) {
+    html += `<h3 class="studyHead"><a href="https://lichess.org/study/${esc(st.id)}" target="_blank" rel="noopener">${esc(studyTitle(st))}</a></h3>`;
+    const chapList = [...st.chapters.values()].sort((a, b) => (chapterOrderKey(a) - chapterOrderKey(b)) || a.name.localeCompare(b.name));
+    for (const g of chapList) {
+      const gk = `${g.studyId}/${g.chapterId}`;
+      html += `<details class="chapterGroup" data-group="${esc(gk)}"><summary><a href="https://lichess.org/study/${esc(g.studyId)}/${esc(g.chapterId)}" target="_blank" rel="noopener">${esc(g.name)}</a> ${deleteChapterBtn(g)}</summary><ul>`;
+      for (const e of g.items) {
+        const due = e.dueAt <= now ? '<b>Due now</b>' : new Date(e.dueAt).toLocaleDateString();
+        html += `<li><b>${esc(e.label || 'Line')}</b> — last ${e.lastPct ?? '—'}%` +
+          ` (best ${e.bestPct ?? '—'}%) · ${e.reps || 0} reps · ${e.lapses || 0} lapses · next: ${due}</li>`;
+      }
+      html += '</ul></details>';
+    }
   }
   el.innerHTML = html;
   const openState = ((bag && bag['ltrainer.settings']) || {}).catalogOpen || {};
   el.querySelectorAll('details.chapterGroup').forEach(d => { d.open = !!openState[d.dataset.group]; });
+  const missingMeta = [...studies.keys()].filter(id => !metaAll[id]);
+  if (missingMeta.length) ensureStudyMeta(missingMeta);
+}
+
+const metaFetching = new Set();
+async function ensureStudyMeta(ids) {
+  const missing = ids.filter(id => !metaFetching.has(id));
+  if (!missing.length) return;
+  missing.forEach(id => metaFetching.add(id));
+  try {
+    const bag = await browser.storage.local.get('ltrainer.studyMeta');
+    const meta = (bag && bag['ltrainer.studyMeta']) || {};
+    let changed = false;
+    await Promise.all(missing.map(async id => {
+      try {
+        const r = await fetch(`https://lichess.org/api/study/${id}.pgn`, { credentials: 'include' });
+        if (!r.ok) return;
+        const games = window.__LTrainerCore.parseStudyPgn(await r.text());
+        if (games.length) {
+          meta[id] = { name: games[0].headers.StudyName || null, chapters: games.map(g => ({ id: g.chapterId, name: g.chapterName })) };
+          changed = true;
+        }
+      } catch (e) { /* offline/private study: fall back to entry data */ }
+    }));
+    if (changed) {
+      await browser.storage.local.set({ 'ltrainer.studyMeta': meta });
+      loadCatalogList();
+    }
+  } catch (e) { /* best-effort */ }
 }
 
 function deleteChapterBtn(g) {

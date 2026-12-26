@@ -49,6 +49,7 @@
   }
   const settingsKey = 'ltrainer.settings';
   const pendingKey = 'ltrainer.pending'; // one-shot homework request from the toolbar popup
+  const studyMetaKey = 'ltrainer.studyMeta'; // {studyId: {name, chapters:[{id,name}]}} for grouping in popup/options
   const sessionKey = (studyId, chapterId) => `ltrainer.session.${studyId}.${chapterId}`;
   const studySessionKey = studyId => `ltrainer.session.${studyId}.study`;
   function storageKeyForSession(s) {
@@ -221,11 +222,20 @@
     stats[key] = recordedStats;
     const prev = cat[catKey];
     if (catKey !== key) delete cat[catKey];
+    let studyName = null, chapterIndex = null;
+    try {
+      const st = analysis && analysis.study;
+      studyName = (st && st.data && st.data.name) || null;
+      const prevs = (st && st.chapters && st.chapters.list && typeof st.chapters.list.all === 'function')
+        ? st.chapters.list.all() : [];
+      const ix = prevs.findIndex(p => p.id === (item.chapterId || session.chapterId));
+      chapterIndex = ix >= 0 ? ix : null;
+    } catch (e) { /* metadata is best-effort */ }
     cat[key] = {
       ...C.scheduleReview(prev || C.newCard(now), item.pct, now),
       studyId: session.studyId, chapterId: item.chapterId || session.chapterId,
       chapterName: item.chapterName || session.chapterName, path: item.path, label: C.lineLabel(item),
-      sans: item.sans, sansKey,
+      sans: item.sans, sansKey, studyName, chapterIndex,
     };
     // Drop any other entries referring to this same line (stale
     // truncated/drifted duplicates): they would otherwise stay due
@@ -307,6 +317,7 @@
     const chapter = study && typeof study.currentChapter === 'function' ? study.currentChapter() : null;
     return {
       studyId: study && study.data ? study.data.id : null,
+      studyName: study && study.data ? (study.data.name || null) : null,
       chapterId: chapter ? chapter.id : null,
       chapterName: chapter ? chapter.name : '(chapter)',
       orientation: a.data && a.data.orientation ? a.data.orientation : 'white',
@@ -460,7 +471,12 @@
         setStatus(res.verified
           ? `Scored ${doneItem.pct}% — scheduled for review ✓`
           : `⚠ Scored ${doneItem.pct}%, but the catalog write could not be verified — see console (filter LTrainer)`);
-      }).catch(e => console.warn('[LTrainer] scheduleLine failed', e));
+        // The stats line above was rendered before this async write
+        // landed (it would still show the just-completed line as due);
+        // refresh now that the catalog actually reflects the new date.
+        refreshPanelStats();
+        renderControls(true);
+      }).catch(e => { console.warn('[LTrainer] scheduleLine failed', e); refreshPanelStats(); });
       if (isLastLine) {
         finishSession('finished');
         showReport(); // auto-advance to the report on completion
@@ -583,12 +599,17 @@
     // Fallback: stamped enumeration may be incomplete (stamps not yet
     // applied); check the full tree before declaring lines gone.
     let bySansAll = null;
+    let allLinesCache = null;
     const findLineAny = it => {
       const hit = findLine(it);
       if (hit) return hit;
       try {
-        if (!bySansAll) bySansAll = new Map(collectAllLines().map(l => [l.nodes.map(n => n.san).join(' '), l]));
-        return bySansAll.get((it.sans || []).join(' ')) || null;
+        if (!bySansAll) {
+          allLinesCache = collectAllLines();
+          bySansAll = new Map(allLinesCache.map(l => [l.nodes.map(n => n.san).join(' '), l]));
+        }
+        return bySansAll.get((it.sans || []).join(' ')) ||
+          findLineBySansPrefix(allLinesCache, (it.sans || []).join(' ')) || null;
       } catch (e) { return null; }
     };
 
@@ -779,12 +800,7 @@
     const bySans = new Map();
     for (const l of lines) bySans.set(l.nodes.map(n => n.san).join(' '), l);
     let matched = 0;
-    for (const it of items) {
-      const line = bySans.get((it.sans || []).join(' '));
-      if (!line) { dropped.push(it); continue; }
-      // Cheap identity check: already resolved onto this live path.
-      if (it.path === line.path && it.startPath === C.startPathFor(line, session.mode)) { matched++; continue; }
-      matched++;
+    const applyLine = (it, line) => {
       it.path = line.path;
       it.startPath = C.startPathFor(line, session.mode);
       it.nodes = line.nodes;
@@ -794,28 +810,32 @@
         it.userPositions = C.userMovePositions(line, session.mode, it.orientation || session.orientation, liveRootPly);
         it.totalUserMoves = it.userPositions.length;
       }
+    };
+    for (const it of items) {
+      const line = bySans.get((it.sans || []).join(' '));
+      if (!line) { dropped.push(it); continue; }
+      // Cheap identity check: already resolved onto this live path.
+      if (it.path === line.path && it.startPath === C.startPathFor(line, session.mode)) { matched++; continue; }
+      matched++;
+      applyLine(it, line);
     }
     if (dropped.length) {
       // Stamped enumeration may be incomplete (gamebook stamps not yet
       // applied on this tree): retry the misses against all non-computer
       // lines before declaring them gone.
       try {
-        const bySansAll = new Map(collectAllLines().map(l => [l.nodes.map(n => n.san).join(' '), l]));
+        const allLines = collectAllLines();
+        const bySansAll = new Map(allLines.map(l => [l.nodes.map(n => n.san).join(' '), l]));
         for (let i = dropped.length - 1; i >= 0; i--) {
           const it = dropped[i];
-          const line = bySansAll.get((it.sans || []).join(' '));
+          // Exact unstamped match first, then SAN-prefix extension
+          // (item recorded before this line was extended/shortened).
+          const line = bySansAll.get((it.sans || []).join(' ')) ||
+            findLineBySansPrefix(allLines, (it.sans || []).join(' '));
           if (!line) continue;
           dropped.splice(i, 1);
           matched++;
-          it.path = line.path;
-          it.startPath = C.startPathFor(line, session.mode);
-          it.nodes = line.nodes;
-          it.lastDivergenceDepth = line.lastDivergenceDepth || 0;
-          it.label = C.labelFor(line, session.mode, it.orientation || session.orientation, liveRootPly);
-          if (!Object.keys(it.results || {}).length) {
-            it.userPositions = C.userMovePositions(line, session.mode, it.orientation || session.orientation, liveRootPly);
-            it.totalUserMoves = it.userPositions.length;
-          }
+          applyLine(it, line);
         }
         if (matched) console.warn('[LTrainer] resolve fallback matched unstamped lines on chapter', chapterId, 'matched', matched);
       } catch (e) { /* keep drops as-is */ }
@@ -998,12 +1018,14 @@
           l.path.slice(0, -4) === e.path.slice(0, -4) &&
           (C.labelFor(l, 'full', orientation, rootPly) === e.label ||
            C.labelFor(l, 'branch', orientation, rootPly) === e.label));
+        // SAN-prefix extension before path-prefix (see refreshDueSansKeys):
+        // path-prefix alone can pick a sibling leaf at a branching node.
+        if (!cand && sk) cand = findLineBySansPrefix(lines, sk);
         if (!cand && e.path) {
           const cands = lines.filter(l => l.path.length === e.path.length &&
             l.path.slice(0, -4) === e.path.slice(0, -4));
           if (cands.length === 1) cand = cands[0];
         }
-        if (!cand && sk) cand = findLineBySansPrefix(lines, sk);
         if (cand) p = cand.path;
       }
       if (p) out.push(p);
@@ -1063,6 +1085,12 @@
             (C.labelFor(l, 'full', info.orientation, rootPly) === e.label ||
              C.labelFor(l, 'branch', info.orientation, rootPly) === e.label)) || null;
         }
+        // SAN-prefix extension before path-prefix: a recording truncated
+        // at a branching node shares its path prefix with SIBLING leaves
+        // too, and the path-prefix fallback would pick the wrong sibling
+        // (e.g. Qxd6 sibling of an extended cxd6 line). The SAN sequence
+        // extension is far more specific.
+        if (!line && sk) line = findLineBySansPrefix(lines, sk);
         if (!line && e.path) {
           // Last resort: unique path-prefix match (ids drift only in the
           // final segment(s), and recorded labels may predate current
@@ -1071,7 +1099,6 @@
             l.path.slice(0, -4) === e.path.slice(0, -4));
           if (cands.length === 1) line = cands[0];
         }
-        if (!line && sk) line = findLineBySansPrefix(lines, sk);
         if (!line) return e;
         const sans = line.nodes.map(n => n.san);
         return { ...e, sans, sansKey: sans.join(' ') };
@@ -1326,6 +1353,7 @@
     }
     let changed = false;
     let bySansAll = null;
+    let allLinesCache = null;
     const kept = [];
     const curChapId = studyInfo(analysis).chapterId;
     for (const it of sess.items) {
@@ -1339,8 +1367,11 @@
         // Stamped enumeration may be incomplete (stamps not yet applied):
         // retry against all non-computer lines before dropping the item.
         try {
-          if (!bySansAll) bySansAll = new Map(collectAllLines().map(l => [l.nodes.map(n => n.san).join(' '), l]));
-          line = bySansAll.get(sk) || null;
+          if (!bySansAll) {
+            allLinesCache = collectAllLines();
+            bySansAll = new Map(allLinesCache.map(l => [l.nodes.map(n => n.san).join(' '), l]));
+          }
+          line = bySansAll.get(sk) || findLineBySansPrefix(allLinesCache, sk) || null;
         } catch (e) { /* fall through to drop */ }
       }
       if (!line) { changed = true; continue; } // line changed/deleted since save: drop it
@@ -1487,7 +1518,7 @@
       .hint { font-size:11px; color:#9a958f; margin-top:6px; }
     </style>
     <div class="panel" id="panel">
-      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 29</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
+      <div class="head" id="head"><b>♟ Variation Trainer <span class="build">· build 32</span></b><span class="chev">▾</span><button id="hideBtn" title="Hide panel entirely">✕</button></div>
       <div class="body" id="mainBody">
         <div class="row">
           <label for="modeSel">Start lines:</label>
@@ -1910,6 +1941,7 @@
   /* ---------------- boot / polling ---------------- */
   let lastChapterKey = null;
   let remappedKey = null; // chapter key whose saved session has been remapped onto today's tree
+  const metaWrittenFor = new Set(); // studyIds whose metadata was cached this page load
   async function poll() {
     const a = getAnalysis();
     if (!a || !a.study) return;
@@ -1945,6 +1977,24 @@
           !loadedChapterData(info.chapterId);
         if (!dataPending && collectLines().length) { backfillLabels(session); remappedKey = key; }
       } catch (e) { /* transient states during load */ }
+    }
+    // Cache this study's name + chapter order for grouping in the popup
+    // and settings catalog (once per study per page load).
+    if (info.studyId && !metaWrittenFor.has(info.studyId)) {
+      metaWrittenFor.add(info.studyId);
+      try {
+        const prevs = (a.study.chapters && a.study.chapters.list && typeof a.study.chapters.list.all === 'function')
+          ? a.study.chapters.list.all() : [];
+        if (prevs.length) {
+          const bag = await storage('get', studyMetaKey);
+          const meta = (bag && typeof bag === 'object') ? bag : {};
+          meta[info.studyId] = {
+            name: (a.study.data && a.study.data.name) || null,
+            chapters: prevs.map(p => ({ id: p.id, name: p.name })),
+          };
+          await storage('set', studyMetaKey, meta);
+        }
+      } catch (e) { /* metadata cache is best-effort */ }
     }
     // Homework request from the toolbar popup (due line / chapter due set /
     // whole-study due set): consume whenever no session is live in this

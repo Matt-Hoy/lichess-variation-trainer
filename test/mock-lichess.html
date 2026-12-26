@@ -680,6 +680,10 @@ async function main() {
   ok(!catAfter['STUDY/CHAP/e2e7NgNbd2d7'] &&
      Object.values(catAfter).filter(e => (e.sansKey || '').startsWith('e4 e5 Nf3 Nc6 d4 d5')).length === 1,
     'truncated legacy entry merged on completion (no stale duplicate)');
+  const dueN = window.__LTrainer.dueEntriesForScope().length;
+  const statsTxtNow = hostEl.shadowRoot.querySelector('#stats').textContent;
+  ok(dueN === 0 ? !statsTxtNow.includes('due for review') : statsTxtNow.includes('due for review'),
+    'panel due text matches actual due count after schedule settles (due=' + dueN + ')');
   // Stale truncated duplicate NEXT TO the current exact-key entry (the
   // Bc5 shape): completing the line must clean the duplicate up too.
   store['ltrainer.catalog']['STUDY/CHAP/qqqq'] = {
@@ -695,6 +699,24 @@ async function main() {
   const catAfter2 = window.__LTrainer.getCatalog();
   ok(Object.values(catAfter2).filter(e => (e.sansKey || '').startsWith('e4 e5 Nf3 Nc6 d4 d5')).length === 1,
     'schedule cleanup removes stale duplicate beside exact-key entry');
+  // Sibling-divergence regression: entry recorded for the c4 leaf BEFORE
+  // it was extended (…c4 e5); the Nf3 sibling shares path length+prefix.
+  // SAN-extension matching must win over path-prefix matching.
+  await A.study.setChapter('CHAP2');
+  await sleep(900);
+  const c4Leaf = nodeAtPath2('d2d7c2');
+  const extNode = { id: 'e7', san: 'e5', uci: 'c2e5', ply: 4, fen: 'x fen', children: [], gamebook: {} };
+  c4Leaf.children.push(extNode);
+  await window.__LTrainer.startNewSession({ dueEntries: [{
+    studyId: 'STUDY', chapterId: 'CHAP2', chapterName: 'Tactics 1', path: 'd2d7c2', label: '2.c4',
+    sans: ['d4', 'd5', 'c4'], sansKey: 'd4 d5 c4',
+    ease: 2.5, intervalDays: 0, reps: 0, lapses: 0, dueAt: Date.now() - 1000, lastPct: 80, bestPct: 80, reviews: 1,
+  }] });
+  c4Leaf.children = c4Leaf.children.filter(c => c !== extNode);
+  await sleep(600);
+  const ss3 = window.__LTrainer.getSession();
+  ok(ss3 && ss3.items.length === 1 && ss3.items[0].sans.join(' ') === 'd4 d5 c4',
+    'extended sibling matched by SAN extension, not path prefix');
   out.push('RESULT item sans=' + item.sans.join(' ') + ' pct=' + item.pct);
   document.getElementById('result').textContent = out.join('\n');
 }
